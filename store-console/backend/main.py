@@ -1,0 +1,106 @@
+from typing import Optional
+from fastapi import FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
+
+from .config import settings
+from .models import (
+    BillCheckoutRequest,
+    BillCheckoutResponse,
+    ChatRequest,
+    ChatResponse,
+    InventoryResponse,
+    OverviewResponse,
+    SalesPeriod,
+    SalesResponse,
+    StoresResponse,
+)
+from .services.aws_service import AwsStoreService
+from .services.chat_service import answer_mock_chat
+from .services.llm_chat_service import answer_llm_chat
+from .services.mock_service import MockStoreService
+
+app = FastAPI(
+    title="PricePulse Store Console API",
+    version="2.0.0",
+    description="Retail store console & POS billing backend supporting mock and AWS Redshift/Bedrock modes.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+mock_service = MockStoreService()
+aws_service: Optional[AwsStoreService] = None
+
+
+def _get_aws_service() -> AwsStoreService:
+    global aws_service
+    if aws_service is None:
+        aws_service = AwsStoreService()
+    return aws_service
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "data_mode": settings.data_mode,
+        "region": settings.aws_region,
+        "redshift_workgroup": settings.redshift_workgroup,
+        "redshift_database": settings.redshift_database,
+        "redshift_schema": settings.redshift_schema,
+    }
+
+
+@app.get("/api/stores", response_model=StoresResponse)
+def list_stores():
+    if settings.data_mode == "aws":
+        return StoresResponse(mode="aws", stores=_get_aws_service().list_stores())
+    return StoresResponse(mode="mock", stores=mock_service.list_stores())
+
+
+@app.get("/api/stores/{store_id}/overview", response_model=OverviewResponse)
+def get_store_overview(store_id: str):
+    if settings.data_mode == "aws":
+        return _get_aws_service().get_overview(store_id)
+    return mock_service.get_overview(store_id)
+
+
+@app.get("/api/stores/{store_id}/inventory", response_model=InventoryResponse)
+def get_store_inventory(
+    store_id: str,
+    q: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+):
+    if settings.data_mode == "aws":
+        return _get_aws_service().get_inventory(store_id, q=q, category=category, status=status)
+    return mock_service.get_inventory(store_id, q=q, category=category, status=status)
+
+
+@app.get("/api/stores/{store_id}/sales", response_model=SalesResponse)
+def get_store_sales(
+    store_id: str,
+    period: SalesPeriod = Query(default="month"),
+):
+    if settings.data_mode == "aws":
+        return _get_aws_service().get_sales(store_id, period=period)
+    return mock_service.get_sales(store_id, period=period)
+
+
+@app.post("/api/stores/{store_id}/bills", response_model=BillCheckoutResponse)
+def create_bill(store_id: str, payload: BillCheckoutRequest):
+    if settings.data_mode == "aws":
+        return _get_aws_service().create_bill(store_id, payload)
+    return mock_service.create_bill(store_id, payload)
+
+
+@app.post("/api/chat", response_model=ChatResponse)
+def chat(payload: ChatRequest):
+    if settings.data_mode == "aws":
+        return answer_llm_chat(_get_aws_service(), payload.store_id, payload.question, payload.history)
+    return answer_mock_chat(mock_service, payload.store_id, payload.question)

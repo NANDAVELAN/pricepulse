@@ -1,0 +1,12 @@
+.env
+bronze/
+**/.env
+**/.env.bak
+**/__pycache__/
+**/.pytest_cache/
+**/node_modules/
+store-console/frontend/dist/
+
+
+# Local notes with AWS account details
+PROJECT_STATE.md
