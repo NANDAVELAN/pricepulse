@@ -101,15 +101,9 @@ class AwsStoreService:
             label="Live Redshift",
             refreshed_at=refreshed_at,
             warehouse=f"{settings.redshift_database}.{self.schema}",
-            bedrock_connected=self.llm_connected,
             llm_provider=self.llm_provider,
             llm_connected=self.llm_connected,
         )
-
-    def invalidate_store(self, store_id: str) -> None:
-        self.db.cache.invalidate_prefix(f"overview:{store_id}")
-        self.db.cache.invalidate_prefix(f"inventory:{store_id}")
-        self.db.cache.invalidate_prefix(f"sales:{store_id}")
 
     def _load_stores_map(self) -> dict[str, tuple[int, StoreInfo]]:
         cached = self.db.cache.get("stores_map")
@@ -290,7 +284,7 @@ class AwsStoreService:
             FROM latest_inv li
             JOIN {sc}.gold_dim_products p ON p.product_sk = li.product_sk
             LEFT JOIN {sc}.gold_dim_suppliers sup ON sup.supplier_sk = p.supplier_sk
-            WHERE li.rn = 1 AND li.stock_qty <= li.reorder_point
+            WHERE li.rn = 1 AND p.is_active AND li.stock_qty <= li.reorder_point
             ORDER BY CAST(li.stock_qty AS DOUBLE PRECISION) / NULLIF(li.reorder_point, 0) ASC, li.stock_qty ASC
         """
 
@@ -500,12 +494,13 @@ class AwsStoreService:
                     li.reorder_point,
                     p.unit_cost,
                     p.list_price,
+                    COALESCE(p.tax_rate, 0.05) AS tax_rate,
                     COALESCE(lc.competitor_price, p.list_price) AS competitor_price
                 FROM latest_inv li
                 JOIN {sc}.gold_dim_products p ON p.product_sk = li.product_sk
                 LEFT JOIN {sc}.gold_dim_suppliers sup ON sup.supplier_sk = p.supplier_sk
                 LEFT JOIN latest_comp lc ON lc.product_sk = li.product_sk AND lc.rn = 1
-                WHERE li.rn = 1
+                WHERE li.rn = 1 AND p.is_active
                 ORDER BY p.product_name
             """
             rows = self.db.execute_sql(sql, {"store_sk": store_sk})
@@ -553,6 +548,7 @@ class AwsStoreService:
                         competitor_price=round(comp, 2),
                         margin_pct=round(margin_pct, 1),
                         competitor_gap_pct=round(gap_pct, 1),
+                        tax_rate_pct=round(_num(r["tax_rate"]) * 100.0, 2),
                         stock_status=st_status,
                     )
                 )
@@ -609,8 +605,9 @@ class AwsStoreService:
         inventory = self.get_inventory(store_id)
         next_invoice_id = self.get_overview(store_id).till_state.next_invoice_id
 
-        # This number counts gold_fact_orders, which POS bills never enter, so the suffix keeps invoice ids unique
-        event_id = str(uuid.uuid4())
+        # The browser keeps one id per cart, so a retried bill is stored once.
+        # next_invoice_id counts gold_fact_orders, which POS bills never enter, so the suffix keeps invoice ids unique
+        event_id = str(req.event_id or uuid.uuid4())
         event = build_bill_event(
             inventory.store,
             inventory.items,
@@ -751,6 +748,7 @@ class AwsStoreService:
             SELECT
                 COALESCE(p.category, 'Other') AS category,
                 SUM(s.quantity) AS units,
+                COUNT(DISTINCT s.product_sk) AS products_cnt,
                 COALESCE(SUM(s.line_amount), 0) AS rev
             FROM {sc}.gold_fact_sales s
             JOIN {sc}.gold_fact_orders o ON o.order_id = s.order_id
@@ -831,7 +829,7 @@ class AwsStoreService:
                 avg_bill=round(cur_rev / cur_bills, 2) if cur_bills else 0.0,
                 prev_avg_bill=round(prev_rev / prev_bills, 2) if prev_bills else 0.0,
                 units_sold=total_units,
-                products_sold_count=len(products_sold),
+                products_sold_count=sum(_int(r["products_cnt"]) for r in cat_rows),
                 best_period_kind=cfg["best_kind"],
                 best_label=best_bar.label,
                 best_value=best_bar.value,
@@ -844,7 +842,7 @@ class AwsStoreService:
         return self.db.cache.set(cache_key, res)
 
     def build_chat_context(self, store_id: str) -> dict[str, Any]:
-        """Collects compact live warehouse metrics for Amazon Bedrock grounding."""
+        """Collects compact live warehouse metrics to ground chat answers."""
         overview = self.get_overview(store_id)
         inventory = self.get_inventory(store_id)
         sales_month = self.get_sales(store_id, period="month")

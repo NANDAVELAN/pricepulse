@@ -1,6 +1,10 @@
+import logging
 from typing import Optional
-from fastapi import FastAPI, Query
+
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from .config import settings
 from .models import (
@@ -22,7 +26,7 @@ from .services.mock_service import MockStoreService
 app = FastAPI(
     title="PricePulse Store Console API",
     version="2.0.0",
-    description="Retail store console & POS billing backend supporting mock and AWS Redshift/Bedrock modes.",
+    description="Retail store console & POS billing backend supporting mock and AWS Redshift modes.",
 )
 
 app.add_middleware(
@@ -32,6 +36,20 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+logger = logging.getLogger(__name__)
+
+
+@app.exception_handler(BotoCoreError)
+@app.exception_handler(ClientError)
+@app.exception_handler(TimeoutError)
+def aws_unavailable(request: Request, exc: Exception):
+    logger.error("AWS call failed for %s", request.url.path, exc_info=exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Can't reach AWS. Your login may have expired: run 'aws login', then try again."},
+    )
+
 
 mock_service = MockStoreService()
 aws_service: Optional[AwsStoreService] = None

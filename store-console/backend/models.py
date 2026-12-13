@@ -1,4 +1,5 @@
 from typing import Literal, Optional
+from uuid import UUID
 from pydantic import BaseModel, Field
 
 
@@ -24,7 +25,6 @@ class SourceMeta(BaseModel):
     label: str
     refreshed_at: str
     warehouse: str
-    bedrock_connected: bool = False
     llm_provider: str = "Mock"
     llm_connected: bool = False
 
@@ -125,6 +125,7 @@ class InventoryItem(BaseModel):
     competitor_price: float
     margin_pct: float
     competitor_gap_pct: float
+    tax_rate_pct: float
     stock_status: StockStatus
 
 
@@ -186,9 +187,7 @@ class BillLineRequest(BaseModel):
 
 
 class BillCheckoutRequest(BaseModel):
-    event_id: Optional[str] = None
-    event_ts: Optional[str] = None
-    billed_at_local: Optional[str] = None
+    event_id: Optional[UUID] = None
     payment_mode: PaymentMode = "UPI"
     discount_pct: float = Field(default=0.0, ge=0.0, le=50.0)
     lines: list[BillLineRequest] = Field(min_length=1)
@@ -215,6 +214,7 @@ class BillLineEvent(BaseModel):
     line_subtotal_amt: float
     line_discount_amt: float
     line_taxable_amt: float
+    gst_rate_pct: float
     line_gst_amt: float
     line_round_off_amt: float
     line_net_amt: float
@@ -239,7 +239,6 @@ class PosBillCompletedEvent(BaseModel):
     discount_pct: float
     discount_amt: float
     taxable_amt: float
-    gst_rate_pct: float = 5.0
     gst_amt: float
     round_off_amt: float
     total_amt: float

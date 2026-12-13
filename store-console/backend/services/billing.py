@@ -19,7 +19,6 @@ from ..models import (
 )
 
 IST = timezone(timedelta(hours=5, minutes=30))
-GST_RATE_PCT = 5.0
 
 
 def _js_round(value: float) -> int:
@@ -27,7 +26,8 @@ def _js_round(value: float) -> int:
 
 
 def _round2(value: float) -> float:
-    return round(value + 1e-12, 2)
+    # Same steps as round2 in frontend/src/utils/billing.js, so the preview and the bill always agree
+    return math.floor((value + 1e-12) * 100 + 0.5) / 100
 
 
 def _stock_status(stock_qty: int, reorder_level: int) -> StockStatus:
@@ -36,6 +36,17 @@ def _stock_status(stock_qty: int, reorder_level: int) -> StockStatus:
     if stock_qty <= reorder_level:
         return "Low"
     return "OK"
+
+
+def _apportion(amount: float, shares: list[float]) -> list[float]:
+    """Split an amount by share. The last line takes the remainder so the parts add up exactly."""
+    parts: list[float] = []
+    used = 0.0
+    for share in shares[:-1]:
+        part = _round2(amount * share)
+        parts.append(part)
+        used = _round2(used + part)
+    return [*parts, _round2(amount - used)]
 
 
 def build_bill_event(
@@ -67,35 +78,25 @@ def build_bill_event(
 
     discount_amt = _round2(subtotal_amt * req.discount_pct / 100.0)
     taxable_amt = _round2(subtotal_amt - discount_amt)
-    gst_amt = _round2(taxable_amt * GST_RATE_PCT / 100.0)
+
+    # Split the discount across lines, then tax each line at its own rate
+    n_lines = len(raw_items)
+    shares = [(line_sub / subtotal_amt) if subtotal_amt > 0 else (1.0 / n_lines) for _, _, line_sub in raw_items]
+    line_discounts = _apportion(discount_amt, shares)
+    line_taxables = [_round2(line_sub - dis) for (_, _, line_sub), dis in zip(raw_items, line_discounts)]
+    line_gsts = [_round2(taxable * prod.tax_rate_pct / 100.0) for (prod, _, _), taxable in zip(raw_items, line_taxables)]
+    gst_amt = _round2(sum(line_gsts))
+
     raw_total = _round2(taxable_amt + gst_amt)
     total_amt = float(_js_round(raw_total))
     round_off_amt = _round2(total_amt - raw_total)
-
-    # Apportion discount, GST, and round-off per line so sums reconcile to bill totals
-    n_lines = len(raw_items)
-    acc_dis = 0.0
-    acc_gst = 0.0
-    acc_ro = 0.0
+    line_round_offs = _apportion(round_off_amt, shares)
     line_events: list[BillLineEvent] = []
 
     for idx, (prod, qty, line_sub) in enumerate(raw_items):
-        is_last = idx == n_lines - 1
-        share = (line_sub / subtotal_amt) if subtotal_amt > 0 else (1.0 / n_lines)
-
-        if is_last:
-            line_dis = _round2(discount_amt - acc_dis)
-            line_gst = _round2(gst_amt - acc_gst)
-            line_ro = _round2(round_off_amt - acc_ro)
-        else:
-            line_dis = _round2(discount_amt * share)
-            line_gst = _round2(gst_amt * share)
-            line_ro = _round2(round_off_amt * share)
-            acc_dis = _round2(acc_dis + line_dis)
-            acc_gst = _round2(acc_gst + line_gst)
-            acc_ro = _round2(acc_ro + line_ro)
-
-        line_taxable = _round2(line_sub - line_dis)
+        line_dis, line_taxable, line_gst, line_ro = (
+            line_discounts[idx], line_taxables[idx], line_gsts[idx], line_round_offs[idx]
+        )
         new_stock = prod.stock_qty - qty
 
         line_events.append(
@@ -112,6 +113,7 @@ def build_bill_event(
                 line_subtotal_amt=line_sub,
                 line_discount_amt=line_dis,
                 line_taxable_amt=line_taxable,
+                gst_rate_pct=prod.tax_rate_pct,
                 line_gst_amt=line_gst,
                 line_round_off_amt=line_ro,
                 line_net_amt=_round2(line_taxable + line_gst + line_ro),
@@ -128,8 +130,8 @@ def build_bill_event(
     now_utc = datetime.now(timezone.utc)
     return PosBillCompletedEvent(
         event_id=event_id,
-        event_ts=req.event_ts or now_utc.isoformat().replace("+00:00", "Z"),
-        billed_at_local=req.billed_at_local or now_utc.astimezone(IST).isoformat(timespec="seconds"),
+        event_ts=now_utc.isoformat().replace("+00:00", "Z"),
+        billed_at_local=now_utc.astimezone(IST).isoformat(timespec="seconds"),
         store_id=store.store_id,
         store_name=store.name,
         city=store.city,
@@ -142,7 +144,6 @@ def build_bill_event(
         discount_pct=req.discount_pct,
         discount_amt=discount_amt,
         taxable_amt=taxable_amt,
-        gst_rate_pct=GST_RATE_PCT,
         gst_amt=gst_amt,
         round_off_amt=round_off_amt,
         total_amt=total_amt,

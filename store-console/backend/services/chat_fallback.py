@@ -1,20 +1,9 @@
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
-import boto3
-from botocore.exceptions import BotoCoreError, ClientError
-
-from ..config import settings
-from ..models import ChatMessageInput, ChatResponse
-from .aws_service import AwsStoreService
-
-SYSTEM_PROMPT = """You are PricePulse Store Assistant, an analytical copilot for a retail store manager.
-You must answer strictly using the live Redshift pricepulse_dw.gold store context JSON provided below.
-Be concise, concrete, and cite exact INR amounts (₹), product names, SKUs, stock counts, and percentages from the context.
-If a metric is not present in the context, state clearly what is missing instead of inventing numbers."""
+from ..models import ChatResponse
 
 
 def _inr(val: float) -> str:
@@ -22,7 +11,7 @@ def _inr(val: float) -> str:
 
 
 def _build_live_warehouse_fallback(ctx: dict[str, Any], question: str, err_reason: str) -> ChatResponse:
-    """Deterministic fallback grounded in live Redshift pricepulse_dw.gold data when Bedrock is unavailable."""
+    """Deterministic fallback grounded in live Redshift pricepulse_dw.gold data when no AI model answers."""
     store = ctx["store"]
     kpis = ctx["today_kpis"]
     cats = ctx["today_categories"]
@@ -84,73 +73,3 @@ def _build_live_warehouse_fallback(ctx: dict[str, Any], question: str, err_reaso
         src = f"pricepulse_dw.gold (gold_fact_orders · gold_fact_sales · {err_reason})"
 
     return ChatResponse(answer=answer, context_sources=src, mode="aws")
-
-
-def answer_bedrock_chat(
-    aws_service: AwsStoreService,
-    store_id: str,
-    question: str,
-    history: list[ChatMessageInput],
-) -> ChatResponse:
-    ctx = aws_service.build_chat_context(store_id)
-    context_json = json.dumps(ctx, ensure_ascii=False)
-
-    # Build Bedrock Converse messages list (must start with user turn and alternate)
-    messages: list[dict[str, Any]] = []
-    for msg in history[-6:]:
-        if not messages and msg.role != "user":
-            continue
-        if messages and messages[-1]["role"] == msg.role:
-            continue
-        messages.append({"role": msg.role, "content": [{"text": msg.content}]})
-
-    user_prompt = (
-        f"Live store warehouse context (pricepulse_dw.gold):\n{context_json}\n\n"
-        f"Manager question: {question}"
-    )
-    if messages and messages[-1]["role"] == "user":
-        messages[-1] = {"role": "user", "content": [{"text": user_prompt}]}
-    else:
-        messages.append({"role": "user", "content": [{"text": user_prompt}]})
-
-    client = boto3.client("bedrock-runtime", region_name=settings.aws_region)
-    candidate_models = list(
-        dict.fromkeys([
-            settings.bedrock_model_id,
-            "amazon.nova-lite-v1:0",
-            "amazon.nova-micro-v1:0",
-            "us.meta.llama3-3-70b-instruct-v1:0",
-            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        ])
-    )
-
-    last_err_code = "BedrockUnavailable"
-    for model_id in candidate_models:
-        try:
-            resp = client.converse(
-                modelId=model_id,
-                system=[{"text": SYSTEM_PROMPT}],
-                messages=messages,
-                inferenceConfig={"maxTokens": 450, "temperature": 0.2},
-            )
-            parts = resp.get("output", {}).get("message", {}).get("content", [])
-            answer_text = "".join(p.get("text", "") for p in parts).strip()
-            if answer_text:
-                aws_service.bedrock_connected = True
-                return ChatResponse(
-                    answer=answer_text,
-                    context_sources=f"Amazon Bedrock ({model_id}) · pricepulse_dw.gold",
-                    mode="aws",
-                )
-        except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code", "ClientError")
-            msg = exc.response.get("Error", {}).get("Message", str(exc))
-            last_err_code = f"Bedrock {code}: account verification pending" if "currently being verified" in msg else f"Bedrock {code}"
-            aws_service.bedrock_connected = False
-            if "currently being verified" in msg:
-                break
-        except BotoCoreError as exc:
-            last_err_code = f"Bedrock error: {type(exc).__name__}"
-            aws_service.bedrock_connected = False
-
-    return _build_live_warehouse_fallback(ctx, question, last_err_code)

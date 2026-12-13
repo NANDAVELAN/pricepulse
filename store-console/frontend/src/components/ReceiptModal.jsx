@@ -72,7 +72,7 @@ export default function ReceiptModal({ event, isMock, onNewBill, onBackToOvervie
           </div>
         )}
         <div className="r">
-          <span>GST {event.gst_rate_pct}%</span>
+          <span>GST</span>
           <span>{event.gst_amt.toFixed(2)}</span>
         </div>
         <div className="r">

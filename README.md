@@ -7,7 +7,7 @@ A retail pricing and sales analytics project on AWS. Store data moves through a 
 ## What it does
 
 - **Store Console:** overview, inventory, sales and billing screens for each store.
-- **POS billing:** calculates discount, 5% GST and round-off, then publishes each completed bill as an event.
+- **POS billing:** calculates discount, GST at each product's own rate and round-off, then publishes each completed bill as an event.
 - **Batch pipeline:** cleans 12 source datasets (about 700,000 rows) and loads a Redshift warehouse.
 - **Streaming pipeline:** carries POS bills from the till to Redshift in small batches.
 - **Chat:** turns a question into read-only SQL through Hugging Face, with OpenRouter as the fallback.
@@ -91,6 +91,7 @@ The tests use fake AWS clients, so they never contact AWS. The Glue scripts have
 | Path | Contents |
 |---|---|
 | `glue_scripts/` | The three Glue jobs: two batch, one for POS bills |
+| `lambda_functions/` | The Lambda that saves each POS bill to S3 |
 | `store-console/backend/` | FastAPI app, with mock and AWS modes |
 | `store-console/frontend/` | React console |
 | `raw_bronze_schema_profile.md` | Profile of the 12 source datasets |

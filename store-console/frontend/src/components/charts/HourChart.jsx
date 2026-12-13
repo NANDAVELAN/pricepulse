@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ax, scaleAxis } from "../../utils/format";
 
-export default function HourChart({ points }) {
+export default function HourChart({ points, currentLabel, previousLabel }) {
   const svgRef = useRef(null);
   const [size, setSize] = useState({ width: 0, height: 300 });
 
@@ -57,7 +57,7 @@ export default function HourChart({ points }) {
       <svg
         ref={svgRef}
         role="img"
-        aria-label="Sales by hour today compared with last Tuesday"
+        aria-label={`Sales by hour: ${currentLabel} compared with ${previousLabel}`}
       >
         {W > 0 && (
           <>
@@ -122,13 +122,13 @@ export default function HourChart({ points }) {
                   y={y(todayPts[n].today) - 12}
                   textAnchor="middle"
                 >
-                  Today {ax(todayPts[n].today)}
+                  {currentLabel} {ax(todayPts[n].today)}
                 </text>
               </>
             )}
 
             <text x={x(lastPts.length - 1) + 6} y={y(lastPts[lastPts.length - 1].last_tue) + 4}>
-              Last Tue
+              {previousLabel}
             </text>
           </>
         )}

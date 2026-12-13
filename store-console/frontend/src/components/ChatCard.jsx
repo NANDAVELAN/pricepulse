@@ -9,36 +9,11 @@ const SUGGESTIONS = [
   "Are we priced above competitors?",
 ];
 
-export default function ChatCard({ storeId, sourceMeta, overviewVersion }) {
+export default function ChatCard({ storeId, sourceMeta }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const listRef = useRef(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    async function seedInitial() {
-      try {
-        const res = await api.sendChat({
-          store_id: storeId,
-          question: "Why are sales up today?",
-          history: [],
-        });
-        if (!cancelled) {
-          setMessages([
-            { role: "user", content: "Why are sales up today?" },
-            { role: "assistant", content: res.answer, sources: res.context_sources },
-          ]);
-        }
-      } catch {
-        if (!cancelled) setMessages([]);
-      }
-    }
-    seedInitial();
-    return () => {
-      cancelled = true;
-    };
-  }, [storeId, overviewVersion]);
 
   useEffect(() => {
     if (listRef.current) {

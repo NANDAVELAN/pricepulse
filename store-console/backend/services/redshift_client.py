@@ -70,6 +70,7 @@ class RedshiftDataClient:
         params: Optional[dict[str, Any]] = None,
         poll_interval: float = 0.25,
         timeout_seconds: float = 60.0,
+        max_rows: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         kwargs: dict[str, Any] = {
             "WorkgroupName": settings.redshift_workgroup,
@@ -131,7 +132,7 @@ class RedshiftDataClient:
                 values = [self._decode_cell(cell) for cell in record]
                 rows.append(dict(zip(col_names, values)))
             next_token = page.get("NextToken")
-            if not next_token:
+            if not next_token or (max_rows is not None and len(rows) >= max_rows):
                 break
 
-        return rows
+        return rows[:max_rows]

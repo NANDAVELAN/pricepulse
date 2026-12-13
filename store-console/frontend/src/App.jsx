@@ -7,6 +7,7 @@ import BillingView from "./components/BillingView";
 import InventoryView from "./components/InventoryView";
 import SalesView from "./components/SalesView";
 import ReceiptModal from "./components/ReceiptModal";
+import { newEventId } from "./utils/billing";
 
 const VALID_VIEWS = new Set(["overview", "billing", "inventory", "sales"]);
 
@@ -27,7 +28,8 @@ export default function App() {
   const [sales, setSales] = useState(null);
   const [loadingMap, setLoadingMap] = useState({});
   const [errorMap, setErrorMap] = useState({});
-  const [overviewVersion, setOverviewVersion] = useState(0);
+  const [reloadKey, setReloadKey] = useState(0);
+  const latestRequest = useRef({});
 
   // POS bill state
   const [cart, setCart] = useState([]);
@@ -36,6 +38,12 @@ export default function App() {
   const [receiptEvent, setReceiptEvent] = useState(null);
 
   const billingSearchRef = useRef(null);
+
+  // One id per cart: retrying the same bill reuses it, so the bill is stored once
+  const eventIdRef = useRef(null);
+  useEffect(() => {
+    eventIdRef.current = newEventId();
+  }, [cart]);
 
   const navigate = useCallback((view) => {
     const target = VALID_VIEWS.has(view) ? view : "overview";
@@ -73,70 +81,49 @@ export default function App() {
     };
   }, []);
 
-  const loadOverview = useCallback(async (sid) => {
-    setLoadingMap((m) => ({ ...m, overview: true }));
-    setErrorMap((e) => ({ ...e, overview: null }));
+  // Only the newest request of each kind may update the screen, so a slow reply for another store is ignored
+  const load = useCallback(async (kind, request, setData) => {
+    const id = (latestRequest.current[kind] || 0) + 1;
+    latestRequest.current[kind] = id;
+    const isLatest = () => latestRequest.current[kind] === id;
+    setLoadingMap((m) => ({ ...m, [kind]: true }));
+    setErrorMap((e) => ({ ...e, [kind]: null }));
     try {
-      const data = await api.getOverview(sid);
-      setOverview(data);
+      const data = await request();
+      if (isLatest()) setData(data);
     } catch (err) {
-      setErrorMap((e) => ({ ...e, overview: err.message }));
+      if (isLatest()) setErrorMap((e) => ({ ...e, [kind]: err.message }));
     } finally {
-      setLoadingMap((m) => ({ ...m, overview: false }));
+      if (isLatest()) setLoadingMap((m) => ({ ...m, [kind]: false }));
     }
   }, []);
 
-  const loadInventory = useCallback(async (sid) => {
-    setLoadingMap((m) => ({ ...m, inventory: true }));
-    setErrorMap((e) => ({ ...e, inventory: null }));
-    try {
-      const data = await api.getInventory(sid);
-      setInventory(data);
-    } catch (err) {
-      setErrorMap((e) => ({ ...e, inventory: err.message }));
-    } finally {
-      setLoadingMap((m) => ({ ...m, inventory: false }));
-    }
-  }, []);
-
-  const loadSales = useCallback(async (sid, per) => {
-    setLoadingMap((m) => ({ ...m, sales: true }));
-    setErrorMap((e) => ({ ...e, sales: null }));
-    try {
-      const data = await api.getSales(sid, per);
-      setSales(data);
-    } catch (err) {
-      setErrorMap((e) => ({ ...e, sales: err.message }));
-    } finally {
-      setLoadingMap((m) => ({ ...m, sales: false }));
-    }
-  }, []);
-
-  // Load overview & inventory whenever store changes
+  // Load overview & inventory whenever the store changes or a bill completes
   useEffect(() => {
     if (!activeStoreId) return;
-    loadOverview(activeStoreId);
-    loadInventory(activeStoreId);
-  }, [activeStoreId, loadOverview, loadInventory]);
+    load("overview", () => api.getOverview(activeStoreId), setOverview);
+    load("inventory", () => api.getInventory(activeStoreId), setInventory);
+  }, [activeStoreId, reloadKey, load]);
 
   // Load sales whenever store or period changes (or when switching to sales)
   useEffect(() => {
     if (!activeStoreId) return;
-    loadSales(activeStoreId, period);
-  }, [activeStoreId, period, loadSales]);
+    load("sales", () => api.getSales(activeStoreId, period), setSales);
+  }, [activeStoreId, period, load]);
 
   function handleSelectStore(sid) {
+    if (sid === activeStoreId) return;
     setActiveStoreId(sid);
+    setOverview(null);
+    setInventory(null);
+    setSales(null);
     setCart([]);
     setDiscountPct(0);
-    setOverviewVersion((v) => v + 1);
   }
 
   function handleBillCompleted(res) {
     setReceiptEvent(res.event);
-    setOverviewVersion((v) => v + 1);
-    loadOverview(activeStoreId);
-    loadInventory(activeStoreId);
+    setReloadKey((k) => k + 1);
   }
 
   const currentStore =
@@ -174,7 +161,6 @@ export default function App() {
               setInvStatusFilter("Low");
               navigate("inventory");
             }}
-            overviewVersion={overviewVersion}
           />
         )}
 
@@ -189,6 +175,7 @@ export default function App() {
             setPayMode={setPayMode}
             discountPct={discountPct}
             setDiscountPct={setDiscountPct}
+            eventIdRef={eventIdRef}
             onBillCompleted={handleBillCompleted}
             searchInputRef={billingSearchRef}
           />

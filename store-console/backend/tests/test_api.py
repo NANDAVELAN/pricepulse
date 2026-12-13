@@ -1,11 +1,13 @@
+from datetime import datetime, timezone
 import json
 import sys
 import uuid
 from pathlib import Path
 
 import boto3
+import httpx
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, NoCredentialsError
 from fastapi.testclient import TestClient
 
 # Allow running pytest from repo root or store-console
@@ -16,6 +18,7 @@ if str(STORE_CONSOLE_DIR) not in sys.path:
 from backend import main  # noqa: E402
 from backend.config import settings  # noqa: E402
 from backend.main import app, mock_service  # noqa: E402
+from backend.services import llm_chat_service  # noqa: E402
 from backend.services.llm_chat_service import _build_provider_specs, validate_readonly_sql  # noqa: E402
 
 
@@ -78,8 +81,7 @@ def test_bill_checkout_reconciliation_and_stock_effect():
 
     payload = {
         "event_id": "11111111-2222-4333-8444-555555555555",
-        "event_ts": "2026-12-06T01:55:00.000Z",
-        "billed_at_local": "2026-12-06T07:25:00+05:30",
+        "event_ts": "not a date",
         "payment_mode": "Card",
         "discount_pct": 13,
         "lines": [
@@ -95,10 +97,10 @@ def test_bill_checkout_reconciliation_and_stock_effect():
 
     assert ev["event_type"] == "POS_BILL_COMPLETED"
     assert ev["event_id"] == payload["event_id"]
-    assert ev["event_ts"] == payload["event_ts"]
-    assert ev["billed_at_local"] == payload["billed_at_local"]
+    # The server clock is used, never the browser's
+    assert abs((datetime.now(timezone.utc) - datetime.fromisoformat(ev["event_ts"])).total_seconds()) < 60
     assert ev["payment_status"] == "PAID"
-    assert ev["gst_rate_pct"] == 5.0
+    assert {l["gst_rate_pct"] for l in ev["lines"]} == {5.0}
     assert ev["line_count"] == 3
     assert ev["item_count"] == 3 + 2 + p10_prev
     assert round(ev["subtotal_amt"] - ev["discount_amt"], 2) == ev["taxable_amt"]
@@ -147,6 +149,9 @@ def test_readonly_sql_validator():
         "SELECT 1; DROP TABLE gold.gold_dim_stores",
         "UPDATE gold.gold_dim_products SET list_price = 0",
         "COPY gold.gold_fact_sales FROM 's3://x'",
+        "SELECT pg_terminate_backend(123)",
+        "SELECT * FROM pg_user",
+        "SELECT * FROM svv_tables LIMIT 5",
     ]:
         with pytest.raises(ValueError):
             validate_readonly_sql(bad)
@@ -160,9 +165,13 @@ def test_provider_order_hf_primary_openrouter_fallback():
 
 
 class FakeRedshift:
-    """Answers the store, inventory and order-count queries; every other query returns no rows."""
+    """Answers the store, inventory, order-count and category queries; every other query returns no rows."""
+
+    def __init__(self):
+        self.queries = []
 
     def execute_statement(self, Sql, **_):
+        self.queries.append(Sql)
         return {"Id": Sql}
 
     def describe_statement(self, Id):
@@ -175,12 +184,17 @@ class FakeRedshift:
         elif "latest_comp" in Id:
             base = {"category": "Dairy", "supplier_name": "Sup", "reorder_point": 5, "competitor_price": "50.00"}
             rows = [
-                {**base, "product_id": "A", "product_name": "Milk", "sku": "SKU-A", "stock_qty": 7, "unit_cost": "20.10", "list_price": "33.33"},
-                {**base, "product_id": "B", "product_name": "Curd", "sku": "SKU-B", "stock_qty": 100, "unit_cost": "10.00", "list_price": "19.99"},
-                {**base, "product_id": "C", "product_name": "Ghee", "sku": "SKU-C", "stock_qty": 0, "unit_cost": "90.00", "list_price": "99.00"},
+                {**base, "product_id": "A", "product_name": "Milk", "sku": "SKU-A", "stock_qty": 7, "unit_cost": "20.10", "list_price": "33.33", "tax_rate": "0.1800"},
+                {**base, "product_id": "B", "product_name": "Curd", "sku": "SKU-B", "stock_qty": 100, "unit_cost": "10.00", "list_price": "19.99", "tax_rate": "0.0500"},
+                {**base, "product_id": "C", "product_name": "Ghee", "sku": "SKU-C", "stock_qty": 0, "unit_cost": "90.00", "list_price": "99.00", "tax_rate": "0.0000"},
             ]
         elif "AS total_orders" in Id:
             rows = [{"total_orders": 123}]
+        elif "AS products_cnt" in Id:
+            rows = [
+                {"category": "Dairy", "units": 90, "rev": "900.00", "products_cnt": 40},
+                {"category": "Bakery", "units": 10, "rev": "100.00", "products_cnt": 11},
+            ]
         cols = list(rows[0]) if rows else []
         return {
             "ColumnMetadata": [{"name": c} for c in cols],
@@ -203,7 +217,8 @@ class FakeSns:
 @pytest.fixture
 def aws_sns(monkeypatch):
     sns = FakeSns()
-    fakes = {"redshift-data": FakeRedshift(), "sns": sns}
+    sns.redshift = FakeRedshift()
+    fakes = {"redshift-data": sns.redshift, "sns": sns}
     monkeypatch.setattr(boto3, "client", lambda name, **_: fakes[name])
     monkeypatch.setattr(main, "aws_service", None)
     monkeypatch.setattr(settings, "data_mode", "aws")
@@ -224,18 +239,18 @@ def test_aws_bill_is_published_to_sns(aws_sns):
     body = r.json()
     ev = body["event"]
 
-    # 3 x 33.33 + 3 x 19.99 = 159.96; less 10% = 143.96; plus 5% GST = 151.16; rounds to 151
+    # Milk: 99.99 less 10.00 = 89.99, 18% GST = 16.20. Curd: 59.97 less 6.00 = 53.97, 5% GST = 2.70
     assert (ev["subtotal_amt"], ev["discount_amt"], ev["taxable_amt"]) == (159.96, 16.0, 143.96)
-    assert (ev["gst_amt"], ev["round_off_amt"], ev["total_amt"]) == (7.2, -0.16, 151.0)
-    assert round(sum(l["line_net_amt"] for l in ev["lines"]), 2) == 151.0
+    assert [(l["gst_rate_pct"], l["line_gst_amt"]) for l in ev["lines"]] == [(18.0, 16.2), (5.0, 2.7)]
+    assert (ev["gst_amt"], ev["round_off_amt"], ev["total_amt"]) == (18.9, 0.14, 163.0)
+    assert round(sum(l["line_net_amt"] for l in ev["lines"]), 2) == 163.0
     assert [(l["product_id"], l["qty"], l["unit_cost"]) for l in ev["lines"]] == [("A", 3, 20.1), ("B", 3, 10.0)]
     assert ev["lines"][0]["inventory_effect"] == {
         "qty_deducted": 3, "prev_stock_qty": 7, "new_stock_qty": 4, "reorder_level": 5, "stock_status": "Low",
     }
 
-    assert ev["event_id"] != browser_id
-    assert uuid.UUID(ev["event_id"]).version == 4
-    assert ev["invoice_id"] == f"INV-S001-000124-{ev['event_id'][:6].upper()}"
+    assert ev["event_id"] == browser_id
+    assert ev["invoice_id"] == "INV-S001-000124-111111"
     assert body["next_invoice_id"] == "INV-S001-000124"
     assert body["low_stock_count"] == 2  # Ghee was already out, Milk is now low
 
@@ -248,9 +263,95 @@ def test_aws_bill_is_published_to_sns(aws_sns):
         "low_stock_count": {"DataType": "Number", "StringValue": "1"},
     }
 
-    # Redshift's order count has not moved, but the next bill must still get its own invoice number
-    again = client.post("/api/stores/S001/bills", json=payload).json()
-    assert again["event"]["invoice_id"] != ev["invoice_id"]
+    # A retry of the same cart keeps its id, so the loader stores it once
+    retry = client.post("/api/stores/S001/bills", json=payload).json()["event"]
+    assert (retry["event_id"], retry["invoice_id"]) == (ev["event_id"], ev["invoice_id"])
+
+    # Redshift's order count has not moved, but a different bill still gets its own invoice number
+    other = client.post("/api/stores/S001/bills", json={**payload, "event_id": None}).json()["event"]
+    assert uuid.UUID(other["event_id"]).version == 4
+    assert other["invoice_id"] != ev["invoice_id"]
+
+    # The id becomes an S3 file name, so anything that is not a UUID is refused
+    assert client.post("/api/stores/S001/bills", json={**payload, "event_id": "../x"}).status_code == 422
+
+
+def test_aws_inventory_and_low_stock_skip_inactive_products(aws_sns):
+    client.get("/api/stores/S001/overview")
+    client.get("/api/stores/S001/inventory")
+    stock_queries = [q for q in aws_sns.redshift.queries if "latest_inv" in q]
+    assert len(stock_queries) == 2
+    assert all("p.is_active" in q for q in stock_queries)
+
+
+def test_aws_sales_counts_every_product_sold(aws_sns):
+    kpis = client.get("/api/stores/S001/sales").json()["kpis"]
+    assert kpis["products_sold_count"] == 51
+    assert kpis["units_sold"] == 100
+
+
+def test_aws_connection_error_tells_user_to_log_in(aws_sns, monkeypatch):
+    def expired(**_):
+        raise NoCredentialsError()
+
+    monkeypatch.setattr(aws_sns.redshift, "execute_statement", expired)
+    r = client.get("/api/stores")
+    assert r.status_code == 503
+    assert "aws login" in r.json()["detail"]
+
+
+def _fake_llm(monkeypatch, handler):
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        llm_chat_service.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    monkeypatch.setattr(settings, "hf_token", "test-key")
+    monkeypatch.setattr(settings, "openrouter_api_key", "")
+
+
+def test_aws_chat_runs_query_and_caps_rows(aws_sns, monkeypatch):
+    many = [[{"longValue": n}] for n in range(1000)]
+    real_result = aws_sns.redshift.get_statement_result
+    pages = []
+
+    def result(Id, **kw):
+        if "gold_fact_returns LIMIT 300000" not in Id:
+            return real_result(Id)
+        pages.append(kw)
+        return {"ColumnMetadata": [{"name": "n"}], "Records": many, "NextToken": "more" if len(pages) < 3 else None}
+
+    monkeypatch.setattr(aws_sns.redshift, "get_statement_result", result)
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            sql = "SELECT n FROM gold.gold_fact_returns LIMIT 300000"
+            call = {"id": "1", "type": "function", "function": {"name": "run_redshift_query", "arguments": json.dumps({"sql": sql})}}
+            return httpx.Response(200, json={"choices": [{"message": {"content": "", "tool_calls": [call]}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Done."}}]})
+
+    _fake_llm(monkeypatch, handler)
+    r = client.post("/api/chat", json={"store_id": "S001", "question": "Returns?"}).json()
+    assert r["answer"] == "Done."
+    assert json.loads(sent[1]["messages"][-1]["content"])["row_count"] == 100
+    assert len(pages) == 1
+
+
+def test_aws_chat_stops_at_total_time_limit(aws_sns, monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        raise httpx.ReadTimeout("slow")
+
+    _fake_llm(monkeypatch, handler)
+    monkeypatch.setattr(settings, "hf_fallback_models", "m2,m3")
+    monkeypatch.setattr(llm_chat_service, "CHAT_TOTAL_SECONDS", 0, raising=False)
+    r = client.post("/api/chat", json={"store_id": "S001", "question": "How is the store doing?"})
+    assert r.status_code == 200
+    assert calls == []
+    assert "Anna Nagar" in r.json()["answer"]
 
 
 @pytest.mark.parametrize("line", [{"product_id": "A", "qty": 8}, {"product_id": "NOPE", "qty": 1}])

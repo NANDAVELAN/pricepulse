@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,7 +11,7 @@ import httpx
 from ..config import settings
 from ..models import ChatMessageInput, ChatResponse
 from .aws_service import AwsStoreService
-from .bedrock_service import _build_live_warehouse_fallback
+from .chat_fallback import _build_live_warehouse_fallback
 
 REDSHIFT_SCHEMA_DOC = """Redshift schema `gold` tables in database `pricepulse_dw`:
 - gold.gold_dim_stores(store_sk BIGINT, store_id VARCHAR, store_name VARCHAR, city VARCHAR, country VARCHAR, store_type VARCHAR, opened_date DATE, timezone VARCHAR, is_active BOOLEAN)
@@ -31,12 +32,17 @@ Important conventions:
 - Completed revenue orders use `order_status = 'COMPLETED'`.
 - `gold_fact_inventory` and `gold_fact_competitor` contain historical snapshots; use `ROW_NUMBER() OVER (PARTITION BY product_sk ORDER BY snapshot_date DESC, snapshot_timestamp DESC)` (or `observation_date DESC, observed_at DESC`) to get the latest state per product for a store.
 - Always anchor date filters relative to `MAX(order_date)` for the store rather than `CURRENT_DATE`.
+- `gold_fact_returns.product_sk` is NULL when the order had several products, because the source does not say which one came back. Say so when ranking returned products.
 - Always filter queries to the active store (`store_sk = ...`) unless the user explicitly asks to compare across stores."""
+
+CHAT_TOTAL_SECONDS = 60.0
+CHAT_MAX_ROWS = 100
 
 FORBIDDEN_SQL_RE = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|COPY|UNLOAD|GRANT|REVOKE|VACUUM|ANALYZE|CALL|EXECUTE|MERGE|INTO)\b",
     re.IGNORECASE,
 )
+SYSTEM_OBJECT_RE = re.compile(r"\b(pg_|stl_|stv_|svl_|svv_|svcs_|sys_|information_schema\b|set_config\b)", re.IGNORECASE)
 
 TOOLS = [
     {
@@ -97,6 +103,9 @@ def validate_readonly_sql(raw_sql: str) -> str:
     if FORBIDDEN_SQL_RE.search(no_comments):
         raise ValueError("Query contains forbidden write or administrative SQL keywords.")
 
+    if SYSTEM_OBJECT_RE.search(no_comments):
+        raise ValueError("System tables and functions are not permitted.")
+
     if not re.search(r"\bLIMIT\s+\d+\b", no_comments, re.IGNORECASE):
         no_comments = f"SELECT * FROM ({no_comments}) AS _pp_sub LIMIT 100"
 
@@ -155,12 +164,16 @@ def _call_model_with_tools(
     model_id: str,
     base_messages: list[dict[str, Any]],
     aws_service: AwsStoreService,
+    deadline: float,
 ) -> tuple[str, list[str]]:
     messages = list(base_messages)
     tables_touched: list[str] = []
     use_tools = True
 
     for step in range(6):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Chat time limit reached.")
         body: dict[str, Any] = {
             "model": model_id,
             "messages": messages,
@@ -171,7 +184,12 @@ def _call_model_with_tools(
             body["tools"] = TOOLS
             body["tool_choice"] = "auto"
 
-        resp = client.post(spec.endpoint, headers=spec.headers, json=body)
+        resp = client.post(
+            spec.endpoint,
+            headers=spec.headers,
+            json=body,
+            timeout=min(settings.llm_timeout_seconds, remaining),
+        )
         if resp.status_code == 400 and use_tools:
             use_tools = False
             continue
@@ -212,7 +230,7 @@ def _call_model_with_tools(
                     for tbl in _extract_tables_used(safe_sql):
                         if tbl not in tables_touched:
                             tables_touched.append(tbl)
-                    rows = aws_service.db.execute_sql(safe_sql, timeout_seconds=30.0)
+                    rows = aws_service.db.execute_sql(safe_sql, timeout_seconds=30.0, max_rows=CHAT_MAX_ROWS)
                     tool_result = {"row_count": len(rows), "rows": rows[:50]}
                 except Exception as sql_exc:
                     tool_result = {"error": str(sql_exc)}
@@ -259,16 +277,20 @@ def answer_llm_chat(
     specs = _build_provider_specs()
     failures: list[str] = []
 
-    with httpx.Client(timeout=settings.llm_timeout_seconds) as client:
+    deadline = time.monotonic() + CHAT_TOTAL_SECONDS
+    with httpx.Client() as client:
         for idx, spec in enumerate(specs):
             if not spec.api_key:
                 failures.append(f"{spec.display_name}: API key not set in .env")
                 continue
 
             for model_id in spec.models:
+                if time.monotonic() >= deadline:
+                    failures.append("Chat time limit reached")
+                    break
                 try:
                     answer_text, tables_touched = _call_model_with_tools(
-                        client, spec, model_id, base_messages, aws_service
+                        client, spec, model_id, base_messages, aws_service, deadline
                     )
                     aws_service.llm_connected = True
                     aws_service.llm_provider = spec.display_name if idx == 0 else f"{spec.display_name} (fallback)"

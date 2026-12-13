@@ -15,6 +15,7 @@ export default function BillingView({
   setPayMode,
   discountPct,
   setDiscountPct,
+  eventIdRef,
   onBillCompleted,
   searchInputRef,
 }) {
@@ -79,7 +80,7 @@ export default function BillingView({
     setSubmitting(true);
     setFlash("");
     try {
-      const payload = buildCheckoutPayload(cart, payMode, discountPct);
+      const payload = buildCheckoutPayload(cart, payMode, discountPct, eventIdRef.current);
       const res = await api.createBill(store.store_id, payload);
       setCart([]);
       setDiscountPct(0);
@@ -171,7 +172,7 @@ export default function BillingView({
               })
             ) : (
               <div className="empty" style={{ gridColumn: "1 / -1" }}>
-                No products match that search.
+                {inventory ? "No products match that search." : "Products are not loaded yet."}
               </div>
             )}
           </div>
@@ -281,7 +282,7 @@ export default function BillingView({
               </span>
             </div>
             <div>
-              <span>GST (5%)</span>
+              <span>GST</span>
               <span>{inr2(calc.tax)}</span>
             </div>
             <div>

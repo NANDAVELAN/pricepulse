@@ -29,7 +29,6 @@ from ..models import (
     LowStockAlert,
     OverviewKPIs,
     OverviewResponse,
-    PosBillCompletedEvent,
     ProductSoldRow,
     RecentBill,
     SalesBar,
@@ -98,7 +97,6 @@ class _StoreRuntime:
             for k in range(4)
         ]
         self.daily_series: list[tuple[date, float]] | None = None
-        self.emitted_events: list[PosBillCompletedEvent] = []
 
 
 class MockStoreService:
@@ -129,7 +127,6 @@ class MockStoreService:
             label="Sample data",
             refreshed_at="06:00",
             warehouse="pricepulse_gold · Mock",
-            bedrock_connected=False,
         )
 
     def list_stores(self) -> list[StoreInfo]:
@@ -284,6 +281,7 @@ class MockStoreService:
                         competitor_price=p.competitor,
                         margin_pct=round(margin_pct, 1),
                         competitor_gap_pct=round(gap_pct, 1),
+                        tax_rate_pct=5.0,
                         stock_status=st_status,
                     )
                 )
@@ -509,7 +507,7 @@ class MockStoreService:
                 rt.store,
                 self.get_inventory(store_id).items,
                 req,
-                event_id=req.event_id or str(uuid.uuid4()),
+                event_id=str(req.event_id or uuid.uuid4()),
                 invoice_id=_inv_no(rt.store.store_id, rt.inv_seq),
             )
 
@@ -530,15 +528,9 @@ class MockStoreService:
                 ),
             )
             rt.recent_bills = rt.recent_bills[:10]
-            rt.emitted_events.append(event)
 
             return BillCheckoutResponse(
                 event=event,
                 low_stock_count=len(self._low_list(rt)),
                 next_invoice_id=_inv_no(rt.store.store_id, rt.inv_seq),
             )
-
-    def get_emitted_events(self, store_id: str) -> list[PosBillCompletedEvent]:
-        with self._lock:
-            rt = self._get_store(store_id)
-            return list(rt.emitted_events)

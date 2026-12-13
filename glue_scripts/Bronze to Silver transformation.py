@@ -55,7 +55,8 @@ spark = glueContext.spark_session
 job = Job(glueContext)
 job.init(raw_args["JOB_NAME"], raw_args)
 
-spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+# Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
+spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
 spark.conf.set("spark.sql.session.timeZone", "UTC")
 
 run_id = raw_args["JOB_NAME"]
@@ -88,6 +89,9 @@ def find_bronze_s3_uri(table_name: str) -> str:
         raise FileNotFoundError(
             f"Could not locate Bronze CSV for '{table_name}' in s3://{bronze_bucket}"
         )
+
+    if len(matches) > 1:
+        raise ValueError(f"Found {len(matches)} Bronze files for '{table_name}', keep only one: {matches}")
 
     print(f"[{table_name}] Reading Bronze source: {matches[0]}")
     return matches[0]
@@ -210,12 +214,14 @@ def sync_catalog_table(df: DataFrame, table_name: str, location: str, partition_
         glue.create_table(DatabaseName=silver_db, TableInput=table_input)
 
     if partition_cols:
-        spark.sql(f"MSCK REPAIR TABLE {silver_db}.{table_name}")
+        spark.sql(f"MSCK REPAIR TABLE {silver_db}.{table_name} SYNC PARTITIONS")
 
 
 def write_silver(df: DataFrame, table_name: str, silver_root: str, partition_cols: list = None):
     partition_cols = partition_cols or []
     out_path = f"{silver_root}/{table_name}/"
+    if partition_cols:
+        df = df.repartition(*partition_cols)  # one file per date instead of one per Spark task
     writer = df.write.mode("overwrite").format("parquet").option("compression", "snappy")
     if partition_cols:
         writer = writer.partitionBy(*partition_cols)

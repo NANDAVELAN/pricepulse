@@ -228,6 +228,7 @@
 
 ### 4.4 `gold.gold_fact_returns`
 - **Rows:** 21,028 | **Dist:** `KEY(product_sk)` | **Sort:** `(return_date, date_sk)`
+- `product_sk` is `NULL` when the order had several products, because the source does not say which one was returned.
 
 | # | Column | Type | Nullable | Encoding | Key / Constraint |
 |---:|---|---|---|---|---|

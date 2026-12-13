@@ -108,10 +108,7 @@ def answer_mock_chat(service: MockStoreService, store_id: str, question: str) ->
         )
 
     return ChatResponse(
-        answer=(
-            "I can't answer that in mock mode. Switch to DATA_MODE=aws in Phase 2 to query "
-            "Amazon Bedrock with live Redshift pricepulse_dw.gold context for this store."
-        ),
+        answer="I can't answer that in mock mode. Set DATA_MODE=aws to ask about live Redshift data.",
         context_sources="mock",
         mode="mock",
     )

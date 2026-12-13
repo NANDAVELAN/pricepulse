@@ -23,7 +23,6 @@ export default function OverviewView({
   cartCount,
   onGoBilling,
   onSeeLowStock,
-  overviewVersion,
 }) {
   if (error) {
     return (
@@ -46,6 +45,7 @@ export default function OverviewView({
   const greet = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
   const isAws = source_meta?.mode === "aws";
   const compLabel = isAws ? "vs 7 days prior" : "vs last Tue";
+  const dayLabel = isAws ? source_meta.refreshed_at : "Today";
   const salesDelta = calcDelta(kpis.today_sales, kpis.last_tue_sales);
   const maxTopUnits = top_sold.length ? Math.max(...top_sold.map((t) => t.units_sold), 1) : 1;
 
@@ -114,14 +114,18 @@ export default function OverviewView({
         <div className="card">
           <div className="chead">
             <h2>Sales by hour</h2>
-            <span>Today until 6 PM vs last Tuesday</span>
+            <span>{isAws ? `${dayLabel} vs 7 days earlier` : "Today until 6 PM vs last Tuesday"}</span>
           </div>
-          <HourChart points={hourly_sales} />
+          <HourChart
+            points={hourly_sales}
+            currentLabel={isAws ? "Latest" : "Today"}
+            previousLabel={isAws ? "7 days ago" : "Last Tue"}
+          />
         </div>
         <div className="card">
           <div className="chead">
             <h2>Sales by category</h2>
-            <span>Today</span>
+            <span>{dayLabel}</span>
           </div>
           <CategoryDonut categories={category_sales} />
         </div>
@@ -130,8 +134,8 @@ export default function OverviewView({
       <div className="grid g3">
         <div className="card">
           <div className="chead">
-            <h2>Most sold today</h2>
-            <span>By units</span>
+            <h2>Most sold</h2>
+            <span>{dayLabel} · by units</span>
           </div>
           <div className="rows">
             {top_sold.map((item, idx) => (
@@ -219,7 +223,7 @@ export default function OverviewView({
       </div>
 
       <div className="grid">
-        <ChatCard storeId={store.store_id} sourceMeta={source_meta} overviewVersion={overviewVersion} />
+        <ChatCard storeId={store.store_id} sourceMeta={source_meta} />
       </div>
 
       <p className="foot">

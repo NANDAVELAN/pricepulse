@@ -77,7 +77,8 @@ spark = glueContext.spark_session
 job = Job(glueContext)
 job.init(raw_args["JOB_NAME"], raw_args)
 
-spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+# Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
+spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
 spark.conf.set("spark.sql.session.timeZone", "UTC")
 
 silver_root = f"s3://{silver_bucket}/pricepulse/silver"
@@ -151,7 +152,7 @@ def sync_gold_catalog(df: DataFrame, table_name: str, location: str, partition_c
         glue_client.create_table(DatabaseName=gold_db, TableInput=table_input)
 
     if partition_cols:
-        spark.sql(f"MSCK REPAIR TABLE {gold_db}.{table_name}")
+        spark.sql(f"MSCK REPAIR TABLE {gold_db}.{table_name} SYNC PARTITIONS")
 
 
 def upsert_to_redshift(df: DataFrame, table_name: str, merge_key: str):
@@ -192,6 +193,8 @@ def upsert_to_redshift(df: DataFrame, table_name: str, merge_key: str):
 def publish_gold(df: DataFrame, table_name: str, merge_key: str, partition_cols: list = None):
     partition_cols = partition_cols or []
     out_path = f"{gold_root}/{table_name}/"
+    if partition_cols:
+        df = df.repartition(*partition_cols)  # one file per date instead of one per Spark task
     writer = df.write.mode("overwrite").format("parquet").option("compression", "snappy")
     if partition_cols:
         writer = writer.partitionBy(*partition_cols)
@@ -466,7 +469,14 @@ def build_gold_fact_payments():
 def build_gold_fact_returns():
     ret = read_silver_table("returns")
     orders = read_silver_table("orders").select("order_id", "store_id")
-    lines = read_silver_table("order_lines").select("order_id", "product_id").dropDuplicates(["order_id"])
+    # The source does not say which product came back, so only single-product orders can name one
+    lines = (
+        read_silver_table("order_lines")
+        .groupBy("order_id")
+        .agg(F.min("product_id").alias("product_id"), F.countDistinct("product_id").alias("_products"))
+        .filter(F.col("_products") == 1)
+        .drop("_products")
+    )
     cust_sk = read_gold_table("gold_dim_customers").select("customer_id", "customer_sk")
     prod_sk = read_gold_table("gold_dim_products").select("product_id", "product_sk")
     store_sk = read_gold_table("gold_dim_stores").select("store_id", "store_sk")
