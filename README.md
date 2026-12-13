@@ -105,6 +105,3 @@ The source CSVs are not in the repo.
 - POS bills load into their own Redshift tables. The console's sales and stock figures do not include them yet, so an item can be oversold.
 - The console has no login. Run it on your own machine only.
 
-## Credits
-
-PricePulse began as a fork of [joeljohnjobinse/pricepulse](https://github.com/joeljohnjobinse/pricepulse). The original idea and the blueprint image above come from that project. The pipelines and Store Console here were built separately.
