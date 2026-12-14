@@ -2,7 +2,7 @@
 
 A retail pricing and sales analytics project on AWS. Store data moves through a Bronze → Silver → Gold data lake into Redshift, and a web console lets store staff see sales, check stock, bill customers and ask questions in plain English.
 
-**Stack:** AWS Glue (PySpark), S3, Redshift Serverless, Firehose, SQS, SNS, Lambda, Step Functions, FastAPI, React and Vite.
+**Stack:** AWS Glue (PySpark), S3, Redshift Serverless, Firehose, SQS, SNS, Lambda, Step Functions, EC2, CloudFront, Cognito, FastAPI, React and Vite.
 
 ## What it does
 
@@ -83,6 +83,16 @@ In Git Bash on Windows, use `./start.sh --mode mock`.
 
 In AWS mode, pressing **Bill** sends a real bill to Firehose, and **Sync prices** changes real prices in Redshift. A sync takes about 4 minutes; keep the app running until it finishes.
 
+## Deploy
+
+The console can also run on AWS: an EC2 server behind CloudFront (HTTPS), with a Cognito login. After the one-time setup, deploy the current checkout with:
+
+```powershell
+.\deploy\redeploy.ps1
+```
+
+[docs/deployment.md](docs/deployment.md) covers the setup, permissions, costs, starting and stopping, passwords and troubleshooting. **Sync prices** works only in the local app.
+
 ## Tests
 
 ```powershell
@@ -101,6 +111,8 @@ The tests use fake AWS clients, so they never contact AWS. The Glue scripts have
 | `glue_scripts/` | The three Glue jobs: two batch, one for POS bills |
 | `lambda_functions/` | One Lambda, which sets prices after a sync |
 | `ml/` | Trains the price model from Redshift (`pip install -r ml/requirements.txt`, then `python ml/train_price_model.py`) |
+| `deploy/` | Scripts that redeploy the hosted console and start its server |
+| `docs/deployment.md` | How the hosted console works and how to run it |
 | `store-console/backend/` | FastAPI app, with mock and AWS modes |
 | `store-console/frontend/` | React console |
 | `raw_bronze_schema_profile.md` | Profile of the 12 source datasets |
@@ -113,5 +125,5 @@ The source CSVs are not in the repo.
 ## Known limits
 
 - POS bills load into their own Redshift tables. The console's sales and stock figures do not include them yet, so an item can be oversold.
-- The console has no login. Run it on your own machine only.
+- The local console has no login, so keep it on your own machine. The hosted one needs a Cognito login, and every user can do everything in it.
 

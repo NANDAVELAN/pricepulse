@@ -1,0 +1,156 @@
+# Hosted console
+
+How the Store Console runs on AWS, and how to operate it. It was deployed on 2026-12-15 in `us-east-1` with the AWS CLI. Account IDs, resource IDs and the site address are left out because this repo is public; the commands below look them up.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    B[Browser] -->|1. username and password| C[Cognito user pool]
+    C -->|2. access token| B
+    B -->|3. HTTPS + token| CF[CloudFront]
+    CF -->|HTTP, port 80| N
+    subgraph EC2 server
+        N[nginx] -->|page files| D[dist/]
+        N -->|/api/| F[FastAPI on 127.0.0.1:8000]
+    end
+    F --> R[(Redshift)]
+    F --> FH[Firehose]
+    F --> S[(S3 status files)]
+    F -->|LLM keys| P[SSM Parameter Store]
+```
+
+- **Login:** `LoginGate.jsx` sends the username and password straight to Cognito over HTTPS. The token is kept for that browser tab and lasts 12 hours.
+- **Token check:** `backend/auth.py` runs on every API route except `/api/health`. It checks the signature, issuer, expiry, token type and app client, and answers 401 if any is wrong.
+- **Users get no AWS access.** Only the server's role can reach Redshift, so a login allows what the app allows and nothing more.
+- **Local use has no login:** with `COGNITO_USER_POOL_ID` and `COGNITO_CLIENT_ID` both empty, the check is off. Never host the app that way.
+
+## Resources
+
+All are tagged `Project=pricepulse`.
+
+| Name | Type | Notes |
+|---|---|---|
+| `pricepulse-app` | EC2 t4g.micro, Amazon Linux 2023, 8 GB gp3 | App in `/opt/pricepulse`, service `pricepulse`, settings in `/etc/pricepulse.env` |
+| `pricepulse-app-ec2-role` | IAM role and instance profile | Permissions below |
+| `pricepulse-app-sg` | Security group | Port 80 from CloudFront's managed prefix list, `com.amazonaws.global.cloudfront.origin-facing`. No SSH |
+| `pricepulse-users` | Cognito user pool, Lite tier | No self sign-up; app client `pricepulse-console` has no secret |
+| "PricePulse Store Console" | CloudFront distribution | HTTP redirects to HTTPS; caching is off |
+| `deploy/pricepulse-app.tar.gz` | File in `nandy-pricepulse-bronze` | The latest app package |
+
+### Permissions of the server's role
+
+| Allowed | On |
+|---|---|
+| Run Redshift Data API statements, and read the results of its own | `pricepulse-wg` workgroup |
+| Put records | `pricepulse-pos-bills-stream` |
+| List | `nandy-pricepulse-bronze` (without it, S3 reports a missing status file as AccessDenied) |
+| Read objects | `pricepulse/*` and the app package in that bucket |
+| Write objects | `pricepulse/price_sync/latest/*`, for Undo |
+| Read parameters | `/pricepulse/*` in Parameter Store |
+| `AmazonSSMManagedInstanceCore` | Shell and deploys through Session Manager |
+
+IAM alone is not enough: Redshift also needs these grants, which were run once.
+
+```sql
+GRANT USAGE ON SCHEMA gold TO "IAMR:pricepulse-app-ec2-role";
+GRANT SELECT ON ALL TABLES IN SCHEMA gold TO "IAMR:pricepulse-app-ec2-role";
+GRANT INSERT ON gold.gold_fact_price_changes TO "IAMR:pricepulse-app-ec2-role";
+```
+
+`ALL TABLES` covers only tables that exist at that moment. Run the `SELECT` grant again after adding a table.
+
+## Price sync stays on the local PC
+
+**Sync prices** does not work on the hosted site and answers "Price sync is not set up". spencers.in refuses requests from AWS, so the crawl runs only in the local app, which sends the prices to SQS. `PRICE_SYNC_QUEUE_URL` is empty on the server on purpose. The hosted site shows the result of a local sync, because both read the same status file and tables.
+
+## Everyday tasks
+
+Run these in PowerShell from the project root, after `aws login`.
+
+**Show the site address**
+
+```powershell
+aws cloudfront list-distributions --query "DistributionList.Items[?Comment=='PricePulse Store Console'].DomainName" --output text
+```
+
+**Stop the server**
+
+```powershell
+aws ec2 stop-instances --region us-east-1 --instance-ids (aws ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=pricepulse-app Name=instance-state-name,Values=running --query "Reservations[].Instances[].InstanceId" --output text)
+```
+
+**Start it again.** Use the script: the server gets a new address each time, and the script points CloudFront at it. The site address stays the same.
+
+```powershell
+.\deploy\start-server.ps1
+```
+
+**Deploy the current checkout.** This builds the frontend, uploads the package without any `.env` file, replaces the app and checks its health. Run `npm ci` in `store-console/frontend` first on a new checkout.
+
+```powershell
+.\deploy\redeploy.ps1
+```
+
+The version before it stays in `/opt/pricepulse/previous`. To go back, open a shell (below) and run:
+
+```bash
+cd /opt/pricepulse && sudo mkdir bad && sudo mv backend dist bad/ && sudo mv previous/* . && sudo systemctl restart pricepulse
+```
+
+**Set or reset a password.** Cognito requires at least 8 characters with upper and lower case, a number and a symbol.
+
+```powershell
+$pool = aws cognito-idp list-user-pools --region us-east-1 --max-results 20 --query "UserPools[?Name=='pricepulse-users'].Id" --output text
+$password = Read-Host "New password"
+aws cognito-idp admin-set-user-password --region us-east-1 --user-pool-id $pool --username <username> --password $password --permanent
+```
+
+**Add a user,** then set their password as above.
+
+```powershell
+aws cognito-idp admin-create-user --region us-east-1 --user-pool-id $pool --username <username> --message-action SUPPRESS
+```
+
+**Add the chat keys.** The server reads them from Parameter Store each time the app starts and never writes them to disk.
+
+```powershell
+aws ssm put-parameter --region us-east-1 --name /pricepulse/HF_TOKEN --type SecureString --value (Read-Host "Key") --overwrite
+```
+
+Do the same for `/pricepulse/OPENROUTER_API_KEY`, then run `.\deploy\redeploy.ps1` or restart the service.
+
+**Open a shell on the server:** AWS Console → EC2 → `pricepulse-app` → Connect → Session Manager.
+
+## Cost
+
+Estimates for `us-east-1` in December 2026, without free-tier credits for EC2:
+
+| Part | Running all month | Stopped |
+|---|---|---|
+| Server | about $6 | $0 |
+| Public IPv4 address | about $3.70 | $0 |
+| 8 GB disk | about $0.65 | about $0.65 |
+| Cognito | $0 up to 10,000 users a month | $0 |
+| CloudFront | $0 up to 1 TB and 10 million requests a month | $0 |
+
+Redshift is extra: every page view can wake it, and it bills while it is active. Check the [Cognito](https://aws.amazon.com/cognito/pricing/) and [CloudFront](https://aws.amazon.com/cloudfront/pricing/) pages for current prices.
+
+## Troubleshooting
+
+| Symptom | Likely cause and fix |
+|---|---|
+| 504 or 502 from CloudFront | The server is stopped, or was started without the script. Run `.\deploy\start-server.ps1` |
+| 502 from nginx | The app is not running. In a shell: `sudo journalctl -u pricepulse -n 50` |
+| "This user has no permanent password yet" | Set one with the command above |
+| Sent back to the login page | The token ended after 12 hours. Sign in again |
+| 500 and `permission denied` in the log | A Redshift grant is missing, often for a new table |
+| "Can't reach AWS" | Look in the app log. The message suggests `aws login`, but on the server the cause is the role's permissions or Redshift |
+| Chat gives only simple answers | No LLM keys in Parameter Store, or the app has not restarted since they were added |
+
+## Known limits
+
+- CloudFront reaches the server over plain HTTP. Browsers always use HTTPS, but a login token is not encrypted on that last step. Fixing it needs a domain and a certificate on the server.
+- Every user can do everything in the app, including creating bills and undoing a price sync.
+- A signed-out or removed user's token keeps working until it expires, up to 12 hours.
+- The server is a single machine with no backup copy. It holds no data, so it can be rebuilt.
