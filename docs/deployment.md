@@ -1,6 +1,6 @@
 # Hosted console
 
-How the Store Console runs on AWS, and how to operate it. It was deployed on 2026-12-15 in `us-east-1` with the AWS CLI. Account IDs, resource IDs and the site address are left out because this repo is public; the commands below look them up.
+How the Store Console runs on AWS, and how to operate it. It was deployed on 2026-12-15 in `us-east-1` with the AWS CLI. The site is at https://d2f8h0r4qi6ge7.cloudfront.net. Account IDs and resource IDs are left out because this repo is public; the commands below look them up.
 
 ## How it fits together
 

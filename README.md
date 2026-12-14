@@ -2,6 +2,8 @@
 
 A retail pricing and sales analytics project on AWS. Store data moves through a Bronze → Silver → Gold data lake into Redshift, and a web console lets store staff see sales, check stock, bill customers and ask questions in plain English.
 
+**Live demo:** https://d2f8h0r4qi6ge7.cloudfront.net (needs a login, with no public sign-up, and may be offline to save AWS credits). To try the console without an account, [run it locally](#run-it-locally) in mock mode.
+
 **The problem:** a grocery store has to react to competitor prices without giving away its margin, and to do that it needs its sales, stock and price data in one place. PricePulse puts that data in a warehouse, then uses it to suggest a better price for each product, apply it within safe limits, and undo it if needed.
 
 This is a learning project. The products and competitor prices are real; the costs, stock, customers and sales history are simulated.
