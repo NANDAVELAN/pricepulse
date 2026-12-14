@@ -74,17 +74,16 @@ Run these in PowerShell from the project root, after `aws login`.
 aws cloudfront list-distributions --query "DistributionList.Items[?Comment=='PricePulse Store Console'].DomainName" --output text
 ```
 
-**Stop the server**
+**See what costs money, stop it, start it again**
 
 ```powershell
-aws ec2 stop-instances --region us-east-1 --instance-ids (aws ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=pricepulse-app Name=instance-state-name,Values=running --query "Reservations[].Instances[].InstanceId" --output text)
+.\deploy\pricepulse-cost.ps1 status
+.\deploy\pricepulse-cost.ps1 stop -WhatIf
+.\deploy\pricepulse-cost.ps1 stop
+.\deploy\pricepulse-cost.ps1 start
 ```
 
-**Start it again.** Use the script: the server gets a new address each time, and the script points CloudFront at it. The site address stays the same.
-
-```powershell
-.\deploy\start-server.ps1
-```
+`-WhatIf` shows what would happen and changes nothing. [Saving credits](#saving-credits) explains what each action covers. Always start the server this way, not from the AWS Console: it gets a new address each time, and the script points CloudFront at it. The site address stays the same.
 
 **Deploy the current checkout.** This builds the frontend, uploads the package without any `.env` file, replaces the app and checks its health. Run `npm ci` in `store-console/frontend` first on a new checkout.
 
@@ -134,13 +133,28 @@ Estimates for `us-east-1` in December 2026, without free-tier credits for EC2:
 | Cognito | $0 up to 10,000 users a month | $0 |
 | CloudFront | $0 up to 1 TB and 10 million requests a month | $0 |
 
-Redshift is extra: every page view can wake it, and it bills while it is active. Check the [Cognito](https://aws.amazon.com/cognito/pricing/) and [CloudFront](https://aws.amazon.com/cloudfront/pricing/) pages for current prices.
+Redshift is extra: every page view can wake it, and it bills $0.375 per RPU-hour while it is active. Check the [Cognito](https://aws.amazon.com/cognito/pricing/) and [CloudFront](https://aws.amazon.com/cloudfront/pricing/) pages for current prices.
+
+### Saving credits
+
+| Part | When it costs money | What `stop` does |
+|---|---|---|
+| Server | Every hour it runs | Stops it. The site is offline until `start` |
+| 15-minute POS schedule | Each run starts a Glue job | Disables it if it is enabled. `start` leaves it disabled |
+| Redshift Serverless | While something queries it | Nothing to stop: it pauses by itself. With the server off, the hosted site no longer wakes it |
+| Glue jobs, Step Functions | While a job runs | Warns about a running job but never stops it, because that could leave tables half written |
+| Firehose, SQS, SNS, Lambda | Per use, close to $0 | Leaves them alone. Turning off the Lambda's queue trigger would save nothing and make a local **Sync prices** fail |
+| Two VPC endpoints, `glue` and `sts` | **Every hour, about $14.60 a month together** | Cannot be paused, only deleted |
+
+The VPC endpoints cost more than the running server. The Silver to Gold and POS Glue jobs run inside the VPC and were set up with these endpoints, so deleting them will probably break those jobs until they are created again. `status` lists them but the script never deletes anything.
+
+Redshift also has its own endpoint in the VPC, which AWS manages; `status` leaves it out. There are no Kinesis data streams in this project. `status` warns if one appears, or a NAT gateway, an Elastic IP, another running server, a SageMaker endpoint or an active Glue trigger.
 
 ## Troubleshooting
 
 | Symptom | Likely cause and fix |
 |---|---|
-| 504 or 502 from CloudFront | The server is stopped, or was started without the script. Run `.\deploy\start-server.ps1` |
+| 504 or 502 from CloudFront | The server is stopped, or was started without the script. Run `.\deploy\pricepulse-cost.ps1 start` |
 | 502 from nginx | The app is not running. In a shell: `sudo journalctl -u pricepulse -n 50` |
 | "This user has no permanent password yet" | Set one with the command above |
 | Sent back to the login page | The token ended after 12 hours. Sign in again |

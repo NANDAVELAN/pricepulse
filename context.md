@@ -130,7 +130,7 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 - **A Glue job needs the Redshift connection attached** under Job details → Connections. Naming it in the script is not enough; without it the job fails with "The connection attempt failed".
 - **Each bill sent to Firehose must end with a newline.** Firehose joins bills into one file, and the Glue loader reads one bill per line.
 - **Empty Cognito settings turn the login off.** That is meant for local use; a hosted app must have both `COGNITO_USER_POOL_ID` and `COGNITO_CLIENT_ID`.
-- **Start the hosted server with `deploy/start-server.ps1`.** Its address changes on every start, and CloudFront must be told the new one.
+- **Start the hosted server with `deploy/pricepulse-cost.ps1 start`.** Its address changes on every start, and CloudFront must be told the new one.
 - **A new `gold` table needs a Redshift grant** for the hosted app's role; see [docs/deployment.md](docs/deployment.md#permissions-of-the-servers-role).
 - **The POS loader depends on its job bookmark** to read only new files.
 - **The price sync Lambda needs `SYNC_TOPIC_ARN`** to send emails. If it is empty, syncs work but no email is sent.

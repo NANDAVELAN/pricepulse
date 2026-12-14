@@ -19,7 +19,7 @@ Assert-Ok 'Packaging'
 if (& $tar -tzf $package | Select-String '\.env') { throw 'The package contains a .env file, so nothing was uploaded' }
 
 $id = aws ec2 describe-instances --filters Name=tag:Name,Values=pricepulse-app Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text
-if (-not $id) { throw 'The server is not running. Run deploy\start-server.ps1 first' }
+if (-not $id) { throw 'The server is not running. Run deploy\pricepulse-cost.ps1 start first' }
 aws s3api put-object --bucket $bucket --key $key --body $package --tagging 'Project=pricepulse' --query ETag --output text
 Assert-Ok 'Upload'
 
