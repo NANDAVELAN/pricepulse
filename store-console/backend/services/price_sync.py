@@ -1,4 +1,4 @@
-"""The Sync prices button: crawls competitor prices, hands them to the price sync Lambda, and undoes the last sync."""
+"""The Sync prices button: crawls competitor prices, sends them to the price sync queue, and undoes the last sync."""
 
 from __future__ import annotations
 
@@ -14,7 +14,9 @@ from ..models import PriceSyncStatus
 from . import price_crawler
 from .aws_service import AwsStoreService
 
-STUCK_AFTER = timedelta(minutes=11)  # the crawl stops after 9 and the Lambda after 1
+# The crawl stops after 9 minutes. Then SQS tries the Lambda up to 3 times: each try takes at most 1 minute,
+# and a failed message comes back after the 6 minute visibility timeout, so the last try ends by minute 9 + 13 = 22.
+STUCK_AFTER = timedelta(minutes=25)
 
 
 def _s3():
@@ -49,6 +51,8 @@ def get_status(aws: AwsStoreService, store_id: str) -> Optional[PriceSyncStatus]
 def start(aws: AwsStoreService, store_id: str) -> PriceSyncStatus:
     # shortcut: two clicks in the same second could both start, use an SQS FIFO queue if several people sync one store
     current = get_status(aws, store_id)
+    if not settings.price_sync_queue_url:
+        raise HTTPException(status_code=503, detail="Price sync is not set up: PRICE_SYNC_QUEUE_URL is empty.")
     if current and current.status == "RUNNING":
         raise HTTPException(status_code=409, detail="A price sync is already running for this store.")
     now = datetime.now(timezone.utc)
@@ -71,13 +75,13 @@ def run(status: PriceSyncStatus) -> None:
         prices = price_crawler.crawl(links, on_progress)
         if not prices:
             raise RuntimeError("No competitor prices could be read, so no prices were changed")
-        boto3.client("lambda", region_name=settings.aws_region).invoke(
-            FunctionName=settings.price_sync_function,
-            InvocationType="Event",
-            Payload=json.dumps({
+        # The queue keeps the message until the price sync Lambda has finished it, and retries it if the Lambda fails
+        boto3.client("sqs", region_name=settings.aws_region).send_message(
+            QueueUrl=settings.price_sync_queue_url,
+            MessageBody=json.dumps({
                 "store_id": status.store_id, "sync_id": status.sync_id, "started_at": status.started_at.isoformat(),
                 "prices": {product_id: str(price) for product_id, price in prices.items()},
-            }).encode(),
+            }),
         )
     except Exception as e:
         status.status, status.error = "FAILED", str(e)

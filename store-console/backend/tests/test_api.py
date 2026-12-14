@@ -397,10 +397,11 @@ class FakeS3:
 
 @pytest.fixture
 def price_sync_aws(aws_fake, monkeypatch):
-    aws_fake.s3, aws_fake.invoked = FakeS3(), []
-    fake_lambda = type("FakeLambda", (), {"invoke": lambda _, **kw: aws_fake.invoked.append(kw)})()
-    fakes = {"redshift-data": aws_fake.redshift, "s3": aws_fake.s3, "lambda": fake_lambda}
+    aws_fake.s3, aws_fake.sent = FakeS3(), []
+    fake_sqs = type("FakeSqs", (), {"send_message": lambda _, **kw: aws_fake.sent.append(kw)})()
+    fakes = {"redshift-data": aws_fake.redshift, "s3": aws_fake.s3, "sqs": fake_sqs}
     monkeypatch.setattr(boto3, "client", lambda name, **_: fakes[name])
+    monkeypatch.setattr(settings, "price_sync_queue_url", "https://sqs.test/pricepulse-price-sync-q")
     monkeypatch.setattr(price_crawler, "crawl", lambda links, on_progress: on_progress(len(links)) or {"PRD000001": Decimal("97")})
     return aws_fake
 
@@ -412,12 +413,13 @@ def test_price_sync_starts_once_then_can_be_undone_once(price_sync_aws):
 
     started = client.post(url)
     assert started.status_code == 202
-    sent = json.loads(price_sync_aws.invoked[0]["Payload"])
+    assert price_sync_aws.sent[0]["QueueUrl"] == "https://sqs.test/pricepulse-price-sync-q"
+    sent = json.loads(price_sync_aws.sent[0]["MessageBody"])
     assert sent["sync_id"] == started.json()["sync_id"] and sent["prices"] == {"PRD000001": "97"}
     assert client.get(url).json()["checked"] == 50
     assert client.post(url).status_code == 409
     assert client.post(url + "/undo").status_code == 409
-    assert len(price_sync_aws.invoked) == 1
+    assert len(price_sync_aws.sent) == 1
 
     (key,) = price_sync_aws.s3.files
     price_sync_aws.s3.files[key] = json.dumps({**started.json(), "status": "DONE", "changed": 2}).encode()
@@ -436,7 +438,7 @@ def test_price_sync_that_never_finished_can_be_restarted(price_sync_aws):
     assert client.post(url).status_code == 202
 
 
-def test_refused_crawl_fails_the_sync_and_never_reaches_the_lambda(price_sync_aws, monkeypatch):
+def test_refused_crawl_fails_the_sync_and_never_reaches_the_queue(price_sync_aws, monkeypatch):
     def refuse(request, timeout):
         raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, None)
 
@@ -446,7 +448,13 @@ def test_refused_crawl_fails_the_sync_and_never_reaches_the_lambda(price_sync_aw
         client.post("/api/stores/S001/price-sync")
     status = client.get("/api/stores/S001/price-sync").json()
     assert status["status"] == "FAILED" and "403" in status["error"]
-    assert price_sync_aws.invoked == []
+    assert price_sync_aws.sent == []
+
+
+def test_price_sync_without_a_queue_url_is_refused_before_the_crawl(price_sync_aws, monkeypatch):
+    monkeypatch.setattr(settings, "price_sync_queue_url", "")
+    assert client.post("/api/stores/S001/price-sync").status_code == 503
+    assert price_sync_aws.s3.files == {} and price_sync_aws.sent == []
 
 
 def test_price_sync_needs_aws_mode():
@@ -521,26 +529,137 @@ def test_read_price_only_accepts_the_exact_item():
     assert price_crawler.read_price("<html>new design</html>", "P", "1") is None
 
 
-def test_sync_keeps_price_when_product_is_missing_and_saves_the_rest(sync_lambda, monkeypatch):
-    saved, sqls = [], []
-    rows = [
-        {"product_id": f"PRD00000{n}", "product_sk": n, "store_sk": 9, "unit_cost": "80", "price": "100.00", "opening_price": "100.00", "list_price": "100"}
-        for n in (1, 2)
-    ]
-    monkeypatch.setattr(sync_lambda, "query", lambda *_, **__: rows)
-    monkeypatch.setitem(sync_lambda.MODEL, "elasticity", {})  # no model, so it matches the competitor
-    monkeypatch.setattr(sync_lambda, "save", lambda _, status: saved.append(json.loads(json.dumps(status))))
-    monkeypatch.setattr(sync_lambda, "wait_for", lambda _: None)
-    fake = type("Rs", (), {"batch_execute_statement": lambda _, Sqls, **__: sqls.extend(Sqls) or {"Id": "1"}})()
-    monkeypatch.setattr(sync_lambda, "redshift", fake)
-    event = {"store_id": "S001", "sync_id": "S001-20261214120000", "started_at": "2026-12-14T12:00:00+00:00", "prices": {"PRD000001": "97", "OTHER": "5"}}
+class FakeSyncWorld:
+    """The S3 bucket, Redshift Data API and SNS topic as the price sync Lambda sees them."""
 
-    assert sync_lambda.lambda_handler(event, None) == {"changed": 1, "found": 1}
-    assert [(i["new_price"], i["competitor_price"]) for i in saved[-1]["items"]] == [(97.0, 97.0), (100.0, None)]
-    assert saved[-1]["status"] == "DONE"
-    assert len(sqls) == 2 and all("PRD000001" in q and "PRD000002" not in q for q in sqls)
+    def __init__(self, sync_lambda, monkeypatch):
+        self.s3, self.sqls, self.statements, self.emails = FakeS3(), [], [], []
+        self.fail_saving_done = False
+        self.email_error = None
+        world = self
 
-    for bad in ({}, {"PRD000001": "0"}, {"PRD000001": "NaN"}):
+        class Redshift:
+            def batch_execute_statement(self, Sqls, StatementName, **_):
+                world.sqls.extend(Sqls)
+                world.statements.append({"Id": str(len(world.statements)), "StatementName": StatementName, "Status": "FINISHED"})
+                return {"Id": world.statements[-1]["Id"]}
+
+            def list_statements(self, StatementName, **_):
+                return {"Statements": [st for st in world.statements if st["StatementName"].startswith(StatementName)]}
+
+        class Sns:
+            def publish(self, Subject, **_):
+                if world.email_error:
+                    raise world.email_error
+                world.emails.append(Subject)
+
+        real_put = self.s3.put_object
+
+        def put_object(Key, Body, **kw):
+            if self.fail_saving_done and json.loads(Body)["status"] == "DONE":
+                self.fail_saving_done = False
+                raise RuntimeError("Lambda stopped")
+            real_put(Key=Key, Body=Body, **kw)
+
+        self.s3.put_object = put_object
+        self.rows = [
+            {"product_id": f"PRD00000{n}", "product_sk": n, "store_sk": 9, "unit_cost": "80", "price": "100.00", "opening_price": "100.00", "list_price": "100"}
+            for n in (1, 2)
+        ]
+        monkeypatch.setattr(sync_lambda, "query", lambda *_, **__: self.rows)
+        monkeypatch.setitem(sync_lambda.MODEL, "elasticity", {})  # no model, so it matches the competitor
+        monkeypatch.setattr(sync_lambda, "wait_for", lambda _: None)
+        monkeypatch.setattr(sync_lambda, "s3", self.s3)
+        monkeypatch.setattr(sync_lambda, "redshift", Redshift())
+        monkeypatch.setattr(sync_lambda, "sns", Sns())
+        monkeypatch.setattr(sync_lambda, "TOPIC_ARN", "arn:aws:sns:us-east-1:111122223333:pricepulse-price-sync-events")
+        self.run = lambda message, tries=1: sync_lambda.lambda_handler(
+            {"Records": [{"body": json.dumps(message), "attributes": {"ApproximateReceiveCount": str(tries)}}]}, None)
+
+    def status(self, store_id="S001"):
+        return json.loads(self.s3.files[f"pricepulse/price_sync/latest/{store_id}.json"])
+
+    def app_started(self, message):
+        """What the app saves before it sends the message."""
+        self.s3.files[f"pricepulse/price_sync/latest/{message['store_id']}.json"] = json.dumps(
+            {"store_id": message["store_id"], "sync_id": message["sync_id"], "status": "RUNNING", "started_at": message["started_at"]}).encode()
+
+
+SYNC_MESSAGE = {"store_id": "S001", "sync_id": "S001-20261214120000", "started_at": "2026-12-14T12:00:00+00:00",
+                "prices": {"PRD000001": "97", "OTHER": "5"}}
+
+
+@pytest.fixture
+def world(sync_lambda, monkeypatch):
+    world = FakeSyncWorld(sync_lambda, monkeypatch)
+    world.app_started(SYNC_MESSAGE)
+    return world
+
+
+def test_sync_keeps_price_when_product_is_missing_and_saves_the_rest(world):
+    assert world.run(SYNC_MESSAGE) == {"changed": 1, "found": 1}
+    status = world.status()
+    assert [(i["new_price"], i["competitor_price"]) for i in status["items"]] == [(97.0, 97.0), (100.0, None)]
+    assert status["status"] == "DONE" and "writing" not in status
+    assert json.loads(world.s3.files["pricepulse/price_sync/runs/S001-20261214120000.json"]) == status
+    assert len(world.sqls) == 2 and all("PRD000001" in q and "PRD000002" not in q for q in world.sqls)
+    assert world.emails == ["PricePulse: prices synced for S001"]
+
+
+def test_the_same_message_twice_is_stored_once(world):
+    world.run(SYNC_MESSAGE)
+    assert world.run(SYNC_MESSAGE) == {"skipped": "already finished"}
+    assert len(world.sqls) == 2 and len(world.emails) == 1
+
+
+def test_an_old_message_is_skipped_when_a_newer_sync_has_started(world):
+    world.app_started({**SYNC_MESSAGE, "sync_id": "S001-20261214130000"})
+    assert world.run(SYNC_MESSAGE) == {"skipped": "newer sync"}
+    assert world.sqls == [] and world.status()["sync_id"] == "S001-20261214130000"
+
+
+def test_a_retry_after_writing_does_not_insert_again_and_keeps_the_items_for_undo(world):
+    world.fail_saving_done = True
+    with pytest.raises(RuntimeError):
+        world.run(SYNC_MESSAGE, tries=1)
+    assert world.status()["status"] == "RUNNING" and len(world.sqls) == 2
+
+    world.rows = []  # the prices in Redshift have moved, so deciding again would give different items
+    assert world.run(SYNC_MESSAGE, tries=2) == {"changed": 1, "found": 1}
+    status = world.status()
+    assert status["status"] == "DONE" and status["changed"] == 1 and len(status["items"]) == 2
+    assert len(world.sqls) == 2
+
+
+@pytest.mark.parametrize("prices", [{}, {"PRD000001": "0"}, {"PRD000001": "NaN"}, {"PRD000001": "abc"}])
+def test_unusable_prices_fail_at_once_without_a_retry(world, prices):
+    assert "failed" in world.run({**SYNC_MESSAGE, "prices": prices})  # returning deletes the message
+    status = world.status()
+    assert status["status"] == "FAILED" and "No usable competitor prices" in status["error"]
+    assert world.sqls == [] and world.emails == ["PricePulse: price sync failed for S001"]
+
+
+def test_a_message_that_is_not_a_price_sync_is_dropped(world):
+    assert world.run({**SYNC_MESSAGE, "sync_id": "S002-20261214120000"}) == {"skipped": "bad message"}
+    assert world.status()["status"] == "RUNNING" and world.sqls == []
+
+
+def test_a_temporary_error_is_retried_and_fails_only_on_the_last_try(world, sync_lambda, monkeypatch):
+    def redshift_down(*_, **__):
+        raise RuntimeError("Redshift: connection reset")
+
+    monkeypatch.setattr(sync_lambda, "query", redshift_down)
+    for tries in (1, 2):
         with pytest.raises(RuntimeError):
-            sync_lambda.lambda_handler({**event, "prices": bad}, None)
-        assert saved[-1]["status"] == "FAILED" and len(sqls) == 2
+            world.run(SYNC_MESSAGE, tries=tries)
+        assert world.status()["status"] == "RUNNING" and world.emails == []
+    with pytest.raises(RuntimeError):  # SQS now moves the message to the dead-letter queue
+        world.run(SYNC_MESSAGE, tries=3)
+    assert world.status()["status"] == "FAILED" and "connection reset" in world.status()["error"]
+    assert world.emails == ["PricePulse: price sync failed for S001"]
+
+
+def test_a_failed_email_does_not_fail_the_sync(world):
+    world.email_error = RuntimeError("SNS is down")
+    assert world.run(SYNC_MESSAGE) == {"changed": 1, "found": 1}
+    assert world.status()["status"] == "DONE"

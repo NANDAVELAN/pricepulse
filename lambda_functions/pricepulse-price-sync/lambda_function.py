@@ -10,10 +10,13 @@ import boto3
 
 s3 = boto3.client("s3")
 redshift = boto3.client("redshift-data")
+sns = boto3.client("sns")
 
 BUCKET = os.environ["BRONZE_BUCKET"]
 WORKGROUP = os.environ["REDSHIFT_WORKGROUP"]
 DATABASE = os.environ["REDSHIFT_DATABASE"]
+TOPIC_ARN = os.environ.get("SYNC_TOPIC_ARN", "")  # pricepulse-price-sync-events, empty sends no email
+MAX_TRIES = int(os.environ.get("MAX_TRIES", "3"))  # must match Maximum receives on pricepulse-price-sync-q
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -105,11 +108,57 @@ def query(sql, **params):
     return [dict(zip(names, (next(iter(c.values())) for c in rec))) for rec in page["Records"]]
 
 
-def save(sync_id, status):
+class CannotRetry(Exception):
+    """A problem that a retry cannot fix, so the sync fails at once."""
+
+
+def save(status):
     body = json.dumps(status).encode()
     s3.put_object(Bucket=BUCKET, Key=f"pricepulse/price_sync/latest/{status['store_id']}.json", Body=body, ContentType="application/json")
     if status["status"] != "RUNNING":
-        s3.put_object(Bucket=BUCKET, Key=f"pricepulse/price_sync/runs/{sync_id}.json", Body=body, ContentType="application/json")
+        s3.put_object(Bucket=BUCKET, Key=f"pricepulse/price_sync/runs/{status['sync_id']}.json", Body=body, ContentType="application/json")
+
+
+def read_latest(store_id):
+    """The store's status file, or None. Needs s3:ListBucket, or a missing file gives AccessDenied instead of NoSuchKey."""
+    try:
+        return json.loads(s3.get_object(Bucket=BUCKET, Key=f"pricepulse/price_sync/latest/{store_id}.json")["Body"].read())
+    except s3.exceptions.NoSuchKey:
+        return None
+
+
+def statement_name(sync_id):
+    return f"price-sync-{sync_id}"
+
+
+def already_written(sync_id):
+    """True if an earlier try already wrote this sync to Redshift. Redshift does not enforce primary keys, so we ask
+    the Data API instead, which remembers each statement and its name for 24 hours. Waits for one that is still running."""
+    for st in redshift.list_statements(StatementName=statement_name(sync_id), Status="ALL", RoleLevel=True)["Statements"]:
+        if st["Status"] in ("SUBMITTED", "PICKED", "STARTED"):
+            wait_for(st["Id"])
+            return True
+        if st["Status"] == "FINISHED":
+            return True
+    return False
+
+
+def email(subject, lines):
+    """Sends an email through SNS. A failed email is only logged, so the sync never fails or runs again because of it."""
+    if not TOPIC_ARN:
+        return
+    try:
+        sns.publish(TopicArn=TOPIC_ARN, Subject=subject[:100], Message="\n".join(lines))
+    except Exception as e:
+        print(f"Email not sent: {e}")
+
+
+def fail(status, error):
+    status.update(status="FAILED", error=str(error), changed=0, items=[])
+    status.pop("writing", None)
+    save(status)
+    email(f"PricePulse: price sync failed for {status['store_id']}",
+          [f"Store: {status['store_id']}", f"Sync: {status['sync_id']}", f"Error: {error}", "", "No prices were changed."])
 
 
 def write_prices(sync_id, items, rows, now):
@@ -141,39 +190,89 @@ def write_prices(sync_id, items, rows, now):
             "price_delta, effective_timestamp, effective_date) VALUES " + ", ".join(changed)
         )
     if sqls:
-        wait_for(redshift.batch_execute_statement(WorkgroupName=WORKGROUP, Database=DATABASE, Sqls=sqls)["Id"])
+        wait_for(redshift.batch_execute_statement(
+            WorkgroupName=WORKGROUP, Database=DATABASE, Sqls=sqls, StatementName=statement_name(sync_id))["Id"])
     return len(changed)
 
 
+def sync_prices(status, prices, latest):
+    """Decides the new prices and writes them to Redshift once, even when SQS delivers the message again."""
+    store_id, sync_id = status["store_id"], status["sync_id"]
+    if latest and latest["sync_id"] == sync_id and latest.get("writing") and already_written(sync_id):
+        # An earlier try wrote to Redshift but stopped before saving DONE: keep its items so Undo still works
+        status.update({k: latest[k] for k in ("checked", "total", "changed", "items")})
+        return
+
+    midnight = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    rows = {r["product_id"]: r for r in query(PRICES_SQL, store_id=store_id, day_start=midnight.strftime("%Y-%m-%d %H:%M:%S"))}
+    status["checked"] = status["total"] = len(rows)
+    try:
+        found = {p: Decimal(v) for p, v in prices.items() if p in rows}
+    except (ArithmeticError, TypeError, AttributeError):
+        found = {}
+    if not found or not all(v.is_finite() and v > 0 for v in found.values()):
+        raise CannotRetry("No usable competitor prices, so no prices were changed")
+
+    for product_id, r in sorted(rows.items()):
+        price, competitor = Decimal(r["price"]), found.get(product_id)
+        new, reason = (price, "No competitor price found, kept") if competitor is None else decide_price(
+            price, Decimal(r["opening_price"]), Decimal(r["unit_cost"]), competitor,
+            model_price(product_id, Decimal(r["list_price"]), Decimal(r["unit_cost"])))
+        status["items"].append({
+            "product_id": product_id, "old_price": float(price), "new_price": float(new),
+            "competitor_price": None if competitor is None else float(competitor), "reason": reason,
+        })
+    status["changed"] = sum(i["new_price"] != i["old_price"] for i in status["items"])
+    status["writing"] = True
+    save(status)  # saved before writing, so a retry can tell whether this write finished
+    write_prices(sync_id, status["items"], rows, datetime.now(timezone.utc))
+
+
 def lambda_handler(event, context):
-    """Sets new prices for one store from the competitor prices the app collected. Started by the Sync prices button."""
-    store_id, sync_id = event["store_id"], event["sync_id"]
-    if not re.fullmatch(r"[A-Z0-9]+-\d{14}", sync_id) or not sync_id.startswith(store_id + "-"):
-        raise ValueError(f"Bad sync_id: {sync_id}")
-    status = {"store_id": store_id, "sync_id": sync_id, "status": "RUNNING", "started_at": event["started_at"],
+    """Sets new prices for one store from the competitor prices the app collected.
+
+    The app sends one message per Sync prices click to the SQS queue pricepulse-price-sync-q, and SQS starts this
+    function with that message (batch size 1). Returning normally deletes the message. Raising an error makes SQS try
+    again after the visibility timeout, and after MAX_TRIES tries the message moves to pricepulse-price-sync-dlq.
+    """
+    record = event["Records"][0]
+    tries = int(record["attributes"]["ApproximateReceiveCount"])
+    try:
+        message = json.loads(record["body"])
+        store_id, sync_id, started_at, prices = message["store_id"], message["sync_id"], message["started_at"], message["prices"]
+        if not re.fullmatch(r"[A-Z0-9]+-\d{14}", sync_id) or not sync_id.startswith(store_id + "-") or not isinstance(prices, dict):
+            raise ValueError(f"Bad sync_id: {sync_id}")
+    except (ValueError, KeyError, TypeError) as e:
+        print(f"Dropped a message that is not a price sync: {e}")  # no status file to save it in, and a retry cannot fix it
+        return {"skipped": "bad message"}
+
+    latest = read_latest(store_id)
+    if latest and latest["sync_id"] > sync_id:
+        print(f"Skipped {sync_id}: a newer sync {latest['sync_id']} has started for {store_id}")
+        return {"skipped": "newer sync"}
+    if latest and latest["sync_id"] == sync_id and latest["status"] != "RUNNING":
+        print(f"Skipped {sync_id}: already {latest['status']}")
+        return {"skipped": "already finished"}
+
+    status = {"store_id": store_id, "sync_id": sync_id, "status": "RUNNING", "started_at": started_at,
               "checked": 0, "total": 0, "changed": 0, "undone": False, "error": None, "items": []}
     try:
-        midnight = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
-        rows = {r["product_id"]: r for r in query(PRICES_SQL, store_id=store_id, day_start=midnight.strftime("%Y-%m-%d %H:%M:%S"))}
-        status["checked"] = status["total"] = len(rows)
-        found = {p: Decimal(v) for p, v in event["prices"].items() if p in rows}
-        if not found or not all(v.is_finite() and v > 0 for v in found.values()):
-            raise RuntimeError("No usable competitor prices, so no prices were changed")
-
-        for product_id, r in sorted(rows.items()):
-            price, competitor = Decimal(r["price"]), found.get(product_id)
-            new, reason = (price, "No competitor price found, kept") if competitor is None else decide_price(
-                price, Decimal(r["opening_price"]), Decimal(r["unit_cost"]), competitor,
-                model_price(product_id, Decimal(r["list_price"]), Decimal(r["unit_cost"])))
-            status["items"].append({
-                "product_id": product_id, "old_price": float(price), "new_price": float(new),
-                "competitor_price": None if competitor is None else float(competitor), "reason": reason,
-            })
-        status["changed"] = write_prices(sync_id, status["items"], rows, datetime.now(timezone.utc))
-        status["status"] = "DONE"
+        sync_prices(status, prices, latest)
+    except CannotRetry as e:
+        fail(status, e)  # returning normally deletes the message, so SQS does not retry
+        return {"failed": str(e)}
     except Exception as e:
-        status.update(status="FAILED", error=str(e), items=[])
-        save(sync_id, status)
+        if tries >= MAX_TRIES:
+            fail(status, e)  # the last try: SQS moves the message to the dead-letter queue
+        else:
+            print(f"Try {tries} of {MAX_TRIES} failed, SQS will retry: {e}")
         raise
-    save(sync_id, status)
-    return {"changed": status["changed"], "found": len(found)}
+
+    status["status"] = "DONE"
+    status.pop("writing", None)
+    save(status)
+    found = sum(i["competitor_price"] is not None for i in status["items"])
+    email(f"PricePulse: prices synced for {store_id}",
+          [f"Store: {store_id}", f"Sync: {sync_id}", f"Products checked: {status['checked']}",
+           f"Competitor prices found: {found}", f"Prices changed: {status['changed']}"])
+    return {"changed": status["changed"], "found": found}

@@ -57,7 +57,7 @@ class Settings(BaseSettings):
     s3_bucket: str = "nandy-pricepulse-bronze"
     s3_streaming_prefix: str = "pricepulse/streaming/pos_bills/"
 
-    price_sync_function: str = "pricepulse-price-sync"
+    price_sync_queue_url: str = ""
 
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
