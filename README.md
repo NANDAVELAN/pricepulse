@@ -2,7 +2,7 @@
 
 A retail pricing and sales analytics project on AWS. Store data moves through a Bronze → Silver → Gold data lake into Redshift, and a web console lets store staff see sales, check stock, bill customers and ask questions in plain English.
 
-**Stack:** AWS Glue (PySpark), S3, Redshift Serverless, Firehose, Lambda, Step Functions, FastAPI, React and Vite.
+**Stack:** AWS Glue (PySpark), S3, Redshift Serverless, Firehose, SQS, SNS, Lambda, Step Functions, FastAPI, React and Vite.
 
 ## What it does
 
@@ -11,7 +11,7 @@ A retail pricing and sales analytics project on AWS. Store data moves through a 
 - **Batch pipeline:** cleans 12 source datasets (about 700,000 rows) and loads a Redshift warehouse.
 - **Data:** 50 real grocery products with real names, brands and pack sizes. Their costs, stock, customers and sales history are simulated.
 - **Streaming pipeline:** carries POS bills from the till to Redshift in small batches.
-- **Price sync:** press **Sync prices** to read competitor prices from spencers.in and reprice the selected store with a small sales model. Undo reverses the last sync.
+- **Price sync:** press **Sync prices** to read competitor prices from spencers.in and reprice the selected store with a small sales model. A queue retries a failed sync, and an email reports the result. Undo reverses the last sync.
 - **Chat:** turns a question into read-only SQL through Hugging Face, with OpenRouter as the fallback.
 
 ## Architecture
@@ -33,14 +33,17 @@ flowchart LR
     end
     subgraph Price sync
         WEB[spencers.in] -->|crawl on button press| API
-        API -->|competitor prices| PL[Lambda: model + price limits]
+        API -->|competitor prices| Q[SQS queue]
+        Q --> PL[Lambda: model + price limits]
+        Q -->|after 3 failed tries| DLQ[Dead-letter queue]
         PL --> R
+        PL -->|result| SNS[SNS email]
     end
     UI[React console] <--> API
     R -->|Redshift Data API| API
 ```
 
-Step Functions runs the Glue jobs. The POS loader also writes Silver and Gold copies of each bill to S3.
+Step Functions runs the Glue jobs. The POS loader also writes Silver and Gold copies of each bill to S3. [context.md](context.md#architecture) lists each AWS resource and explains both flows step by step.
 
 ### Original vision
 
@@ -75,7 +78,7 @@ In Git Bash on Windows, use `./start.sh --mode mock`.
 ### Use live AWS data
 
 1. Deploy the AWS resources in the architecture above. This repo has no infrastructure-as-code, so they must be created by hand.
-2. In `store-console/backend/.env`, set `DATA_MODE=aws` and `FIREHOSE_STREAM_NAME`. For chat, also set `HF_TOKEN` or `OPENROUTER_API_KEY`.
+2. In `store-console/backend/.env`, set `DATA_MODE=aws`, `FIREHOSE_STREAM_NAME` (for billing) and `PRICE_SYNC_QUEUE_URL` (for price sync). For chat, also set `HF_TOKEN` or `OPENROUTER_API_KEY`.
 3. Run `.\start.ps1`. It opens `aws login` if your session has expired.
 
 In AWS mode, pressing **Bill** sends a real bill to Firehose, and **Sync prices** changes real prices in Redshift. A sync takes about 4 minutes; keep the app running until it finishes.
