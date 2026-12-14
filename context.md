@@ -10,7 +10,7 @@ Background for anyone, human or AI assistant, picking up this project. The [READ
 | Streaming path (Firehose → S3 → Glue → Redshift) | Working, loader run by hand; checked on 2026-12-14 with real bills, including one sent twice |
 | Console checkout in AWS mode | Working; sends each bill to Firehose |
 | Price sync (Sync prices button → SQS → Lambda) | Working; a normal sync, a duplicate message and a final failure were tested live |
-| Undo of a price sync | Not yet tested live on a sync that changed prices |
+| Undo of a price sync | Working; tested live on 2026-12-15: a sync changed 44 of 50 prices, Undo restored all of them, and a second Undo was refused |
 | Price model (`ml/`) | Used by every price sync; retrained by hand |
 | 15-minute schedule for the POS loader | Exists but **disabled** on purpose: each run costs money even with no new bills |
 | Infrastructure as code | None; everything was created in the AWS Console |
@@ -135,7 +135,6 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 1. Enable the 15-minute schedule if the loader should run by itself.
 2. Include POS bills in the console's sales and stock figures.
 3. Add automated tests for the Glue scripts.
-4. Test Undo live on a sync that changed prices.
 
 ## Rules for changes
 

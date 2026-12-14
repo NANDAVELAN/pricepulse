@@ -10,3 +10,6 @@ store-console/frontend/dist/
 
 # Local notes with AWS account details
 PROJECT_STATE.md
+
+# Local code graph
+graphify-out/
