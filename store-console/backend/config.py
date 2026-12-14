@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     openrouter_app_title: str = "PricePulse Store Console"
 
     sns_topic_arn: str = ""
+    firehose_stream_name: str = ""
     s3_bucket: str = "nandy-pricepulse-bronze"
     s3_streaming_prefix: str = "pricepulse/streaming/pos_bills/"
 

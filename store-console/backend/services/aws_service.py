@@ -32,7 +32,7 @@ from ..models import (
 )
 from .billing import _stock_status, build_bill_event
 from .redshift_client import RedshiftDataClient
-from .sns_publisher import publish_bill_event
+from .firehose_publisher import publish_bill_event
 
 AWS_CATEGORY_COLORS = {
     "Produce": "#2e9e5b",
@@ -604,10 +604,10 @@ class AwsStoreService:
         )
 
     def create_bill(self, store_id: str, req: BillCheckoutRequest) -> BillCheckoutResponse:
-        if not settings.sns_topic_arn.strip():
+        if not settings.firehose_stream_name.strip():
             raise HTTPException(
                 status_code=503,
-                detail="Billing is not set up: SNS_TOPIC_ARN is empty in backend/.env.",
+                detail="Billing is not set up: FIREHOSE_STREAM_NAME is empty in backend/.env.",
             )
 
         # shortcut: POS sales never reduce gold_fact_inventory, so items can oversell; subtract gold_fact_pos_bill_lines when that matters
@@ -627,7 +627,7 @@ class AwsStoreService:
         )
 
         low_lines = [line for line in event.lines if line.inventory_effect.stock_status != "OK"]
-        publish_bill_event(event, low_stock_count=len(low_lines))
+        publish_bill_event(event)
 
         newly_low = sum(
             1

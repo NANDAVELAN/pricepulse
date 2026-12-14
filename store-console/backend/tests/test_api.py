@@ -208,31 +208,31 @@ class FakeRedshift:
         }
 
 
-class FakeSns:
+class FakeFirehose:
     def __init__(self):
-        self.published = []
+        self.records = []
         self.fail = False
 
-    def publish(self, **kwargs):
+    def put_record(self, **kwargs):
         if self.fail:
-            raise ClientError({"Error": {"Code": "AuthorizationError", "Message": "denied"}}, "Publish")
-        self.published.append(kwargs)
-        return {"MessageId": "m1"}
+            raise ClientError({"Error": {"Code": "ServiceUnavailableException", "Message": "slow down"}}, "PutRecord")
+        self.records.append(kwargs)
+        return {"RecordId": "r1", "Encrypted": False}
 
 
 @pytest.fixture
-def aws_sns(monkeypatch):
-    sns = FakeSns()
-    sns.redshift = FakeRedshift()
-    fakes = {"redshift-data": sns.redshift, "sns": sns}
+def aws_fake(monkeypatch):
+    fake = FakeFirehose()
+    fake.redshift = FakeRedshift()
+    fakes = {"redshift-data": fake.redshift, "firehose": fake}
     monkeypatch.setattr(boto3, "client", lambda name, **_: fakes[name])
     monkeypatch.setattr(main, "aws_service", None)
     monkeypatch.setattr(settings, "data_mode", "aws")
-    monkeypatch.setattr(settings, "sns_topic_arn", "arn:aws:sns:us-east-1:000000000000:test-topic")
-    return sns
+    monkeypatch.setattr(settings, "firehose_stream_name", "test-stream")
+    return fake
 
 
-def test_aws_bill_is_published_to_sns(aws_sns):
+def test_aws_bill_is_sent_to_firehose(aws_fake):
     browser_id = "11111111-2222-4333-8444-555555555555"
     payload = {
         "event_id": browser_id,
@@ -260,14 +260,11 @@ def test_aws_bill_is_published_to_sns(aws_sns):
     assert body["next_invoice_id"] == "INV-S001-000124"
     assert body["low_stock_count"] == 2  # Ghee was already out, Milk is now low
 
-    (msg,) = aws_sns.published
-    assert msg["TopicArn"] == settings.sns_topic_arn
-    assert json.loads(msg["Message"]) == ev
-    assert msg["MessageAttributes"] == {
-        "event_type": {"DataType": "String", "StringValue": "POS_BILL_COMPLETED"},
-        "store_id": {"DataType": "String", "StringValue": "S001"},
-        "low_stock_count": {"DataType": "Number", "StringValue": "1"},
-    }
+    (rec,) = aws_fake.records
+    assert rec["DeliveryStreamName"] == "test-stream"
+    data = rec["Record"]["Data"]
+    assert data.endswith(b"\n") and data.count(b"\n") == 1  # exactly one bill per line
+    assert json.loads(data) == ev
 
     # A retry of the same cart keeps its id, so the loader stores it once
     retry = client.post("/api/stores/S001/bills", json=payload).json()["event"]
@@ -282,25 +279,25 @@ def test_aws_bill_is_published_to_sns(aws_sns):
     assert client.post("/api/stores/S001/bills", json={**payload, "event_id": "../x"}).status_code == 422
 
 
-def test_aws_inventory_and_low_stock_skip_inactive_products(aws_sns):
+def test_aws_inventory_and_low_stock_skip_inactive_products(aws_fake):
     client.get("/api/stores/S001/overview")
     client.get("/api/stores/S001/inventory")
-    stock_queries = [q for q in aws_sns.redshift.queries if "latest_inv" in q]
+    stock_queries = [q for q in aws_fake.redshift.queries if "latest_inv" in q]
     assert len(stock_queries) == 2
     assert all("p.is_active" in q for q in stock_queries)
 
 
-def test_aws_sales_counts_every_product_sold(aws_sns):
+def test_aws_sales_counts_every_product_sold(aws_fake):
     kpis = client.get("/api/stores/S001/sales").json()["kpis"]
     assert kpis["products_sold_count"] == 51
     assert kpis["units_sold"] == 100
 
 
-def test_aws_connection_error_tells_user_to_log_in(aws_sns, monkeypatch):
+def test_aws_connection_error_tells_user_to_log_in(aws_fake, monkeypatch):
     def expired(**_):
         raise NoCredentialsError()
 
-    monkeypatch.setattr(aws_sns.redshift, "execute_statement", expired)
+    monkeypatch.setattr(aws_fake.redshift, "execute_statement", expired)
     r = client.get("/api/stores")
     assert r.status_code == 503
     assert "aws login" in r.json()["detail"]
@@ -315,9 +312,9 @@ def _fake_llm(monkeypatch, handler):
     monkeypatch.setattr(settings, "openrouter_api_key", "")
 
 
-def test_aws_chat_runs_query_and_caps_rows(aws_sns, monkeypatch):
+def test_aws_chat_runs_query_and_caps_rows(aws_fake, monkeypatch):
     many = [[{"longValue": n}] for n in range(1000)]
-    real_result = aws_sns.redshift.get_statement_result
+    real_result = aws_fake.redshift.get_statement_result
     pages = []
 
     def result(Id, **kw):
@@ -326,7 +323,7 @@ def test_aws_chat_runs_query_and_caps_rows(aws_sns, monkeypatch):
         pages.append(kw)
         return {"ColumnMetadata": [{"name": "n"}], "Records": many, "NextToken": "more" if len(pages) < 3 else None}
 
-    monkeypatch.setattr(aws_sns.redshift, "get_statement_result", result)
+    monkeypatch.setattr(aws_fake.redshift, "get_statement_result", result)
     sent = []
 
     def handler(request):
@@ -344,7 +341,7 @@ def test_aws_chat_runs_query_and_caps_rows(aws_sns, monkeypatch):
     assert len(pages) == 1
 
 
-def test_aws_chat_stops_at_total_time_limit(aws_sns, monkeypatch):
+def test_aws_chat_stops_at_total_time_limit(aws_fake, monkeypatch):
     calls = []
 
     def handler(request):
@@ -361,21 +358,22 @@ def test_aws_chat_stops_at_total_time_limit(aws_sns, monkeypatch):
 
 
 @pytest.mark.parametrize("line", [{"product_id": "A", "qty": 8}, {"product_id": "NOPE", "qty": 1}])
-def test_aws_bill_rejected_without_publishing(aws_sns, line):
+def test_aws_bill_rejected_without_publishing(aws_fake, line):
     r = client.post("/api/stores/S001/bills", json={"lines": [line]})
     assert r.status_code == 400
-    assert aws_sns.published == []
+    assert aws_fake.records == []
 
 
-def test_aws_bill_without_topic_returns_503(aws_sns, monkeypatch):
-    monkeypatch.setattr(settings, "sns_topic_arn", "")
+def test_aws_bill_without_stream_returns_503(aws_fake, monkeypatch):
+    monkeypatch.setattr(settings, "firehose_stream_name", "")
     r = client.post("/api/stores/S001/bills", json={"lines": [{"product_id": "A", "qty": 1}]})
     assert r.status_code == 503
-    assert "SNS_TOPIC_ARN" in r.json()["detail"]
+    assert "FIREHOSE_STREAM_NAME" in r.json()["detail"]
+    assert aws_fake.records == []
 
 
-def test_aws_bill_publish_failure_returns_502(aws_sns):
-    aws_sns.fail = True
+def test_aws_bill_publish_failure_returns_502(aws_fake):
+    aws_fake.fail = True
     r = client.post("/api/stores/S001/bills", json={"lines": [{"product_id": "A", "qty": 1}]})
     assert r.status_code == 502
 
@@ -398,13 +396,13 @@ class FakeS3:
 
 
 @pytest.fixture
-def price_sync_aws(aws_sns, monkeypatch):
-    aws_sns.s3, aws_sns.invoked = FakeS3(), []
-    fake_lambda = type("FakeLambda", (), {"invoke": lambda _, **kw: aws_sns.invoked.append(kw)})()
-    fakes = {"redshift-data": aws_sns.redshift, "s3": aws_sns.s3, "lambda": fake_lambda}
+def price_sync_aws(aws_fake, monkeypatch):
+    aws_fake.s3, aws_fake.invoked = FakeS3(), []
+    fake_lambda = type("FakeLambda", (), {"invoke": lambda _, **kw: aws_fake.invoked.append(kw)})()
+    fakes = {"redshift-data": aws_fake.redshift, "s3": aws_fake.s3, "lambda": fake_lambda}
     monkeypatch.setattr(boto3, "client", lambda name, **_: fakes[name])
     monkeypatch.setattr(price_crawler, "crawl", lambda links, on_progress: on_progress(len(links)) or {"PRD000001": Decimal("97")})
-    return aws_sns
+    return aws_fake
 
 
 def test_price_sync_starts_once_then_can_be_undone_once(price_sync_aws):
