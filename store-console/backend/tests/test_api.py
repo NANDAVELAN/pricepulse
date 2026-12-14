@@ -275,7 +275,7 @@ def test_aws_bill_is_sent_to_firehose(aws_fake):
     assert uuid.UUID(other["event_id"]).version == 4
     assert other["invoice_id"] != ev["invoice_id"]
 
-    # The id becomes an S3 file name, so anything that is not a UUID is refused
+    # Anything that is not a UUID is refused
     assert client.post("/api/stores/S001/bills", json={**payload, "event_id": "../x"}).status_code == 422
 
 
