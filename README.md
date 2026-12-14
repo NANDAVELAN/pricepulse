@@ -43,7 +43,7 @@ flowchart LR
     R -->|Redshift Data API| API
 ```
 
-Step Functions runs the Glue jobs. The POS loader also writes Silver and Gold copies of each bill to S3. [context.md](context.md#architecture) lists each AWS resource and explains both flows step by step.
+Step Functions runs the Glue jobs. The POS loader also writes Silver and Gold copies of each bill to S3. [context.md](context.md#architecture) lists each AWS resource and explains both flows step by step. A [larger diagram](diagrams/pipeline2.png) shows the same flows with resource names; edit [its HTML source](diagrams/pipeline2.html) to change it.
 
 ### Original vision
 
