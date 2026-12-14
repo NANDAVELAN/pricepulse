@@ -1,8 +1,16 @@
+import { getToken, signOut } from "./auth";
+
 async function requestJson(url, options = {}) {
+  const token = getToken();
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...(token && { Authorization: `Bearer ${token}` }),
+      ...(options.headers || {}),
+    },
     ...options,
   });
+  if (res.status === 401 && token) signOut(); // the login has ended
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
     try {
@@ -17,6 +25,7 @@ async function requestJson(url, options = {}) {
 }
 
 export const api = {
+  getHealth: () => requestJson("/api/health"),
   getStores: () => requestJson("/api/stores"),
   getOverview: (storeId) => requestJson(`/api/stores/${encodeURIComponent(storeId)}/overview`),
   getInventory: (storeId, params = {}) => {
