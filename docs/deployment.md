@@ -144,9 +144,21 @@ Redshift is extra: every page view can wake it, and it bills $0.375 per RPU-hour
 | Redshift Serverless | While something queries it | Nothing to stop: it pauses by itself. With the server off, the hosted site no longer wakes it |
 | Glue jobs, Step Functions | While a job runs | Warns about a running job but never stops it, because that could leave tables half written |
 | Firehose, SQS, SNS, Lambda | Per use, close to $0 | Leaves them alone. Turning off the Lambda's queue trigger would save nothing and make a local **Sync prices** fail |
-| Two VPC endpoints, `glue` and `sts` | **Every hour, about $14.60 a month together** | Cannot be paused, only deleted |
+| Two VPC endpoints, `glue` and `sts` | **Every hour, about $14.60 a month together** | Leaves them alone. Use `glue-off` to delete them and `glue-on` to create them again |
 
-The VPC endpoints cost more than the running server. The Silver to Gold and POS Glue jobs run inside the VPC and were set up with these endpoints, so deleting them will probably break those jobs until they are created again. `status` lists them but the script never deletes anything.
+The VPC endpoints cost more than the running server, but are needed only while a Glue job that uses the Redshift connection runs: Silver to Gold, and the POS loader. Bronze to Silver does not need them. To run one of those jobs:
+
+```powershell
+.\deploy\pricepulse-cost.ps1 glue-on
+```
+
+Wait for "Ready", run the job, and when it has finished:
+
+```powershell
+.\deploy\pricepulse-cost.ps1 glue-off
+```
+
+`glue-off` refuses to run while a Glue job or state machine is running. `glue-on` reads the subnet and security group from the Glue connection `pricepulse-redshift-conn`, so do not delete that connection. The endpoints hold no data, and they are the only thing the script ever deletes.
 
 Redshift also has its own endpoint in the VPC, which AWS manages; `status` leaves it out. There are no Kinesis data streams in this project. `status` warns if one appears, or a NAT gateway, an Elastic IP, another running server, a SageMaker endpoint or an active Glue trigger.
 
@@ -161,6 +173,7 @@ Redshift also has its own endpoint in the VPC, which AWS manages; `status` leave
 | 500 and `permission denied` in the log | A Redshift grant is missing, often for a new table |
 | "Can't reach AWS" | Look in the app log. The message suggests `aws login`, but on the server the cause is the role's permissions or Redshift |
 | Chat gives only simple answers | No LLM keys in Parameter Store, or the app has not restarted since they were added |
+| Silver to Gold or the POS loader fails to connect or times out | The VPC endpoints are deleted. Run `.\deploy\pricepulse-cost.ps1 glue-on`, then run the job again |
 
 ## Known limits
 
