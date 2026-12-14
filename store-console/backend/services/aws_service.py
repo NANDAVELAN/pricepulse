@@ -483,6 +483,15 @@ class AwsStoreService:
                         ) AS rn
                     FROM {sc}.gold_fact_competitor c
                     WHERE c.store_sk = :store_sk
+                ),
+                synced_price AS (
+                    SELECT
+                        product_sk,
+                        new_price,
+                        ROW_NUMBER() OVER (PARTITION BY product_sk ORDER BY effective_timestamp DESC) AS rn
+                    FROM {sc}.gold_fact_price_changes
+                    WHERE store_sk = :store_sk
+                      AND (price_change_id LIKE 'SYNC-%' OR price_change_id LIKE 'UNDO-%')
                 )
                 SELECT
                     p.product_id,
@@ -493,13 +502,14 @@ class AwsStoreService:
                     li.stock_qty,
                     li.reorder_point,
                     p.unit_cost,
-                    p.list_price,
+                    COALESCE(sp.new_price, p.list_price) AS list_price,
                     COALESCE(p.tax_rate, 0.05) AS tax_rate,
                     COALESCE(lc.competitor_price, p.list_price) AS competitor_price
                 FROM latest_inv li
                 JOIN {sc}.gold_dim_products p ON p.product_sk = li.product_sk
                 LEFT JOIN {sc}.gold_dim_suppliers sup ON sup.supplier_sk = p.supplier_sk
                 LEFT JOIN latest_comp lc ON lc.product_sk = li.product_sk AND lc.rn = 1
+                LEFT JOIN synced_price sp ON sp.product_sk = li.product_sk AND sp.rn = 1
                 WHERE li.rn = 1 AND p.is_active
                 ORDER BY p.product_name
             """

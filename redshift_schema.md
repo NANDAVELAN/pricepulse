@@ -3,7 +3,7 @@
 - **Database:** `pricepulse_dw`
 - **Schema:** `gold` (Galaxy / Fact Constellation Schema)
 - **Total User Tables:** 15 (6 Dimensions, 7 batch Facts, 2 POS streaming Facts)
-- **Total Rows:** 700,182 in the 13 batch tables (the POS tables grow with each load)
+- **Total Rows:** 698,232 in the 13 batch tables (the POS tables grow with each load)
 
 ---
 
@@ -16,7 +16,7 @@
 | 3 | `gold.gold_dim_customers` | Dimension | 25,001 | 48 | `customer_sk` | `customer_id` | `ALL` | `(customer_sk)` |
 | 4 | `gold.gold_dim_stores` | Dimension | 25 | 48 | `store_sk` | `store_id` | `ALL` | `(store_sk)` |
 | 5 | `gold.gold_dim_promotions` | Dimension | 251 | 48 | `promotion_sk` | `promotion_id` | `ALL` | `(promotion_sk)` |
-| 6 | `gold.gold_dim_products` | Dimension | 2,000 | 80 | `product_sk` | `product_id` | `ALL` | `(product_sk)` |
+| 6 | `gold.gold_dim_products` | Dimension | 50 | 80 | `product_sk` | `product_id` | `ALL` | `(product_sk)` |
 | 7 | `gold.gold_fact_orders` | Fact | 100,000 | 5,888 | `order_id` | — | `KEY(order_id)` | `(order_date, order_date_sk)` |
 | 8 | `gold.gold_fact_sales` | Fact | 299,921 | 3,840 | `order_line_id` | — | `KEY(product_sk)` | `(order_date, date_sk)` |
 | 9 | `gold.gold_fact_payments` | Fact | 100,000 | 3,584 | `payment_id` | — | `KEY(order_id)` | `(payment_date, date_sk)` |
@@ -31,7 +31,7 @@
 
 | Child Table | Column | Parent Table | Parent Column | Notes |
 |---|---|---|---|---|
-| `gold.gold_dim_products` | `supplier_sk` | `gold.gold_dim_suppliers` | `supplier_sk` | 100% matched (2,000 products → 300 suppliers) |
+| `gold.gold_dim_products` | `supplier_sk` | `gold.gold_dim_suppliers` | `supplier_sk` | 100% matched (50 products → 39 of the 300 suppliers) |
 | `gold.gold_fact_orders` | `order_date_sk` | `gold.gold_dim_date` | `date_sk` | Note: named `order_date_sk` (other facts use `date_sk`) |
 | `gold.gold_fact_orders` | `customer_sk` | `gold.gold_dim_customers` | `customer_sk` | `-1` = `GUEST` checkout |
 | `gold.gold_fact_orders` | `store_sk` | `gold.gold_dim_stores` | `store_sk` | — |
@@ -139,7 +139,7 @@
 | 9 | `status` | `character varying(30)` | `YES` | `lzo` | — |
 
 ### 3.6 `gold.gold_dim_products`
-- **Rows:** 2,000 | **Dist:** `ALL` | **Sort:** `(product_sk)`
+- **Rows:** 50 | **Dist:** `ALL` | **Sort:** `(product_sk)`
 
 | # | Column | Type | Nullable | Encoding | Key / Constraint |
 |---:|---|---|---|---|---|

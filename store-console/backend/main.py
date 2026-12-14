@@ -2,7 +2,7 @@ import logging
 from typing import Optional
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import FastAPI, Query, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -14,10 +14,12 @@ from .models import (
     ChatResponse,
     InventoryResponse,
     OverviewResponse,
+    PriceSyncStatus,
     SalesPeriod,
     SalesResponse,
     StoresResponse,
 )
+from .services import price_sync
 from .services.aws_service import AwsStoreService
 from .services.chat_service import answer_mock_chat
 from .services.llm_chat_service import answer_llm_chat
@@ -60,6 +62,11 @@ def _get_aws_service() -> AwsStoreService:
     if aws_service is None:
         aws_service = AwsStoreService()
     return aws_service
+
+
+def _require_aws_mode() -> None:
+    if settings.data_mode != "aws":
+        raise HTTPException(status_code=400, detail="Price sync needs AWS mode (DATA_MODE=aws).")
 
 
 @app.get("/api/health")
@@ -115,6 +122,25 @@ def create_bill(store_id: str, payload: BillCheckoutRequest):
     if settings.data_mode == "aws":
         return _get_aws_service().create_bill(store_id, payload)
     return mock_service.create_bill(store_id, payload)
+
+
+@app.get("/api/stores/{store_id}/price-sync", response_model=Optional[PriceSyncStatus])
+def get_price_sync(store_id: str):
+    return price_sync.get_status(_get_aws_service(), store_id) if settings.data_mode == "aws" else None
+
+
+@app.post("/api/stores/{store_id}/price-sync", response_model=PriceSyncStatus, status_code=202)
+def start_price_sync(store_id: str, background: BackgroundTasks):
+    _require_aws_mode()
+    status = price_sync.start(_get_aws_service(), store_id)
+    background.add_task(price_sync.run, status)
+    return status
+
+
+@app.post("/api/stores/{store_id}/price-sync/undo", response_model=PriceSyncStatus)
+def undo_price_sync(store_id: str):
+    _require_aws_mode()
+    return price_sync.undo(_get_aws_service(), store_id)
 
 
 @app.post("/api/chat", response_model=ChatResponse)

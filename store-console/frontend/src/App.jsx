@@ -6,10 +6,11 @@ import OverviewView from "./components/OverviewView";
 import BillingView from "./components/BillingView";
 import InventoryView from "./components/InventoryView";
 import SalesView from "./components/SalesView";
+import PricingView from "./components/PricingView";
 import ReceiptModal from "./components/ReceiptModal";
 import { newEventId } from "./utils/billing";
 
-const VALID_VIEWS = new Set(["overview", "billing", "inventory", "sales"]);
+const VALID_VIEWS = new Set(["overview", "billing", "inventory", "sales", "pricing"]);
 
 function getHashView() {
   const h = window.location.hash.replace(/^#/, "");
@@ -26,6 +27,7 @@ export default function App() {
   const [overview, setOverview] = useState(null);
   const [inventory, setInventory] = useState(null);
   const [sales, setSales] = useState(null);
+  const [priceSync, setPriceSync] = useState(null);
   const [loadingMap, setLoadingMap] = useState({});
   const [errorMap, setErrorMap] = useState({});
   const [reloadKey, setReloadKey] = useState(0);
@@ -111,12 +113,39 @@ export default function App() {
     load("sales", () => api.getSales(activeStoreId, period), setSales);
   }, [activeStoreId, period, load]);
 
+  const loadPriceSync = useCallback(
+    () => load("priceSync", () => api.getPriceSync(activeStoreId), setPriceSync),
+    [activeStoreId, load]
+  );
+
+  useEffect(() => {
+    if (activeStoreId) loadPriceSync();
+  }, [activeStoreId, loadPriceSync]);
+
+  // While a sync runs, check it every 5 seconds. When it ends, reload the prices.
+  const syncRunning = priceSync?.status === "RUNNING";
+  useEffect(() => {
+    if (!syncRunning) return;
+    const id = setInterval(loadPriceSync, 5000);
+    return () => {
+      clearInterval(id);
+      setReloadKey((k) => k + 1);
+    };
+  }, [syncRunning, loadPriceSync]);
+
+  function handlePriceSyncChange(status) {
+    if (status.store_id !== activeStoreId) return;
+    setPriceSync(status);
+    if (status.undone) setReloadKey((k) => k + 1);
+  }
+
   function handleSelectStore(sid) {
     if (sid === activeStoreId) return;
     setActiveStoreId(sid);
     setOverview(null);
     setInventory(null);
     setSales(null);
+    setPriceSync(null);
     setCart([]);
     setDiscountPct(0);
   }
@@ -198,6 +227,18 @@ export default function App() {
             onSelectPeriod={setPeriod}
             loading={loadingMap.sales && !sales}
             error={errorMap.sales}
+          />
+        )}
+
+        {activeView === "pricing" && (
+          <PricingView
+            store={currentStore}
+            inventory={inventory}
+            sync={priceSync}
+            error={errorMap.priceSync || errorMap.inventory}
+            isMock={sourceMeta?.mode === "mock"}
+            cartCount={cart.length}
+            onSyncChange={handlePriceSyncChange}
           />
         )}
       </div>

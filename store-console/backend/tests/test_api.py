@@ -1,6 +1,11 @@
+import importlib.util
+import io
 from datetime import datetime, timezone
+from decimal import Decimal
 import json
 import sys
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -18,11 +23,12 @@ if str(STORE_CONSOLE_DIR) not in sys.path:
 from backend import main  # noqa: E402
 from backend.config import settings  # noqa: E402
 from backend.main import app, mock_service  # noqa: E402
-from backend.services import llm_chat_service  # noqa: E402
+from backend.services import llm_chat_service, price_crawler  # noqa: E402
 from backend.services.llm_chat_service import _build_provider_specs, validate_readonly_sql  # noqa: E402
 
 
 client = TestClient(app)
+REAL_CRAWL = price_crawler.crawl
 
 
 def setup_function():
@@ -372,3 +378,171 @@ def test_aws_bill_publish_failure_returns_502(aws_sns):
     aws_sns.fail = True
     r = client.post("/api/stores/S001/bills", json={"lines": [{"product_id": "A", "qty": 1}]})
     assert r.status_code == 502
+
+
+class FakeS3:
+    class exceptions:
+        class NoSuchKey(Exception):
+            pass
+
+    def __init__(self):
+        self.files = {}
+
+    def put_object(self, Key, Body, **_):
+        self.files[Key] = Body
+
+    def get_object(self, Key, **_):
+        if Key not in self.files:
+            raise self.exceptions.NoSuchKey()
+        return {"Body": io.BytesIO(self.files[Key])}
+
+
+@pytest.fixture
+def price_sync_aws(aws_sns, monkeypatch):
+    aws_sns.s3, aws_sns.invoked = FakeS3(), []
+    fake_lambda = type("FakeLambda", (), {"invoke": lambda _, **kw: aws_sns.invoked.append(kw)})()
+    fakes = {"redshift-data": aws_sns.redshift, "s3": aws_sns.s3, "lambda": fake_lambda}
+    monkeypatch.setattr(boto3, "client", lambda name, **_: fakes[name])
+    monkeypatch.setattr(price_crawler, "crawl", lambda links, on_progress: on_progress(len(links)) or {"PRD000001": Decimal("97")})
+    return aws_sns
+
+
+def test_price_sync_starts_once_then_can_be_undone_once(price_sync_aws):
+    url = "/api/stores/S001/price-sync"
+    assert client.get(url).json() is None
+    assert client.post("/api/stores/NOPE/price-sync").status_code == 404
+
+    started = client.post(url)
+    assert started.status_code == 202
+    sent = json.loads(price_sync_aws.invoked[0]["Payload"])
+    assert sent["sync_id"] == started.json()["sync_id"] and sent["prices"] == {"PRD000001": "97"}
+    assert client.get(url).json()["checked"] == 50
+    assert client.post(url).status_code == 409
+    assert client.post(url + "/undo").status_code == 409
+    assert len(price_sync_aws.invoked) == 1
+
+    (key,) = price_sync_aws.s3.files
+    price_sync_aws.s3.files[key] = json.dumps({**started.json(), "status": "DONE", "changed": 2}).encode()
+    assert client.get(url).json()["status"] == "DONE"
+    assert client.post(url + "/undo").json()["undone"] is True
+    assert "UNDO-" in price_sync_aws.redshift.queries[-1]
+    assert client.post(url + "/undo").status_code == 409
+
+
+def test_price_sync_that_never_finished_can_be_restarted(price_sync_aws):
+    url = "/api/stores/S001/price-sync"
+    started = client.post(url).json()
+    (key,) = price_sync_aws.s3.files
+    price_sync_aws.s3.files[key] = json.dumps({**started, "started_at": "2026-01-01T00:00:00Z"}).encode()
+    assert client.get(url).json()["status"] == "FAILED"
+    assert client.post(url).status_code == 202
+
+
+def test_refused_crawl_fails_the_sync_and_never_reaches_the_lambda(price_sync_aws, monkeypatch):
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(price_crawler, "crawl", REAL_CRAWL)
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    with pytest.raises(RuntimeError):  # the test client re-raises what the server would only log
+        client.post("/api/stores/S001/price-sync")
+    status = client.get("/api/stores/S001/price-sync").json()
+    assert status["status"] == "FAILED" and "403" in status["error"]
+    assert price_sync_aws.invoked == []
+
+
+def test_price_sync_needs_aws_mode():
+    assert client.get("/api/stores/S001/price-sync").json() is None
+    assert client.post("/api/stores/S001/price-sync").status_code == 400
+
+
+@pytest.fixture
+def sync_lambda(monkeypatch):
+    for name in ("BRONZE_BUCKET", "REDSHIFT_WORKGROUP", "REDSHIFT_DATABASE"):
+        monkeypatch.setenv(name, "test")
+    monkeypatch.setattr(boto3, "client", lambda name, **_: None)
+    path = STORE_CONSOLE_DIR.parent / "lambda_functions" / "pricepulse-price-sync" / "lambda_function.py"
+    spec = importlib.util.spec_from_file_location("price_sync_lambda", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    "price, opening, cost, competitor, expected, reason",
+    [
+        ("100", "100", "80", "98", "98.00", "Matched competitor"),
+        ("100", "100", "80", "60", "95.00", "5% daily limit reached"),
+        ("100", "100", "80", "150", "105.00", "5% daily limit reached"),
+        ("95", "100", "80", "60", "95.00", "Already at the right price"),  # a second click cannot drop it again
+        ("100", "100", "94", "60", "98.70", "Kept minimum margin"),
+        ("33.33", "33.33", "20", "1", "31.67", "5% daily limit reached"),  # 31.6635 rounds up, so it stays within 5%
+    ],
+)
+def test_price_rules(sync_lambda, price, opening, cost, competitor, expected, reason):
+    new, why = sync_lambda.decide_price(*map(Decimal, (price, opening, cost, competitor)))
+    assert (str(new), why) == (expected, reason)
+
+
+@pytest.mark.parametrize(
+    "best, competitor, expected, reason",
+    [
+        ("103", "100", "103.00", "Best profit price"),
+        ("107", "99", "103.95", "Kept within 5% of competitor"),
+        ("107", "110", "105.00", "5% daily limit reached"),
+        ("107", "70", "95.00", "5% daily limit reached"),  # the competitor is far cheaper, so move down one step
+        (None, "98", "98.00", "Matched competitor"),
+    ],
+)
+def test_model_price_stays_inside_the_limits(sync_lambda, best, competitor, expected, reason):
+    best = best and Decimal(best)
+    new, why = sync_lambda.decide_price(Decimal("100"), Decimal("100"), Decimal("80"), Decimal(competitor), best)
+    assert (str(new), why) == (expected, reason)
+
+
+def test_model_price_has_the_most_profit_and_stays_in_the_range_seen(sync_lambda, monkeypatch):
+    model = {"low": Decimal("0.9"), "high": Decimal("1.08"), "elasticity": {"A": Decimal("-5"), "B": Decimal("-2"), "C": Decimal("-0.5")}}
+    monkeypatch.setattr(sync_lambda, "MODEL", model)
+    prices = [sync_lambda.model_price(p, Decimal("100"), Decimal("80")) for p in "ABCD"]
+    assert prices == [100, 108, 108, None]
+
+
+def test_deployed_model_covers_every_product(sync_lambda):
+    assert set(sync_lambda.MODEL["elasticity"]) == {link["product_id"] for link in price_crawler.read_links()}
+
+
+def _competitor_page(**article):
+    data = json.dumps({"articles": [{"id": "1", "productId": "P", "priceInPaisa": 3050, "limits": {"maxQty": 3}, **article}]}, separators=(",", ":"))
+    return f"<script>self.__next_f.push([1,{json.dumps(data)}])</script>"
+
+
+def test_read_price_only_accepts_the_exact_item():
+    assert price_crawler.read_price(_competitor_page(), "P", "1") == Decimal("30.5")
+    assert price_crawler.read_price(_competitor_page(), "P", "2") is None
+    assert price_crawler.read_price(_competitor_page(limits={"maxQty": 0}), "P", "1") is None
+    assert price_crawler.read_price("<html>new design</html>", "P", "1") is None
+
+
+def test_sync_keeps_price_when_product_is_missing_and_saves_the_rest(sync_lambda, monkeypatch):
+    saved, sqls = [], []
+    rows = [
+        {"product_id": f"PRD00000{n}", "product_sk": n, "store_sk": 9, "unit_cost": "80", "price": "100.00", "opening_price": "100.00", "list_price": "100"}
+        for n in (1, 2)
+    ]
+    monkeypatch.setattr(sync_lambda, "query", lambda *_, **__: rows)
+    monkeypatch.setitem(sync_lambda.MODEL, "elasticity", {})  # no model, so it matches the competitor
+    monkeypatch.setattr(sync_lambda, "save", lambda _, status: saved.append(json.loads(json.dumps(status))))
+    monkeypatch.setattr(sync_lambda, "wait_for", lambda _: None)
+    fake = type("Rs", (), {"batch_execute_statement": lambda _, Sqls, **__: sqls.extend(Sqls) or {"Id": "1"}})()
+    monkeypatch.setattr(sync_lambda, "redshift", fake)
+    event = {"store_id": "S001", "sync_id": "S001-20261214120000", "started_at": "2026-12-14T12:00:00+00:00", "prices": {"PRD000001": "97", "OTHER": "5"}}
+
+    assert sync_lambda.lambda_handler(event, None) == {"changed": 1, "found": 1}
+    assert [(i["new_price"], i["competitor_price"]) for i in saved[-1]["items"]] == [(97.0, 97.0), (100.0, None)]
+    assert saved[-1]["status"] == "DONE"
+    assert len(sqls) == 2 and all("PRD000001" in q and "PRD000002" not in q for q in sqls)
+
+    for bad in ({}, {"PRD000001": "0"}, {"PRD000001": "NaN"}):
+        with pytest.raises(RuntimeError):
+            sync_lambda.lambda_handler({**event, "prices": bad}, None)
+        assert saved[-1]["status"] == "FAILED" and len(sqls) == 2

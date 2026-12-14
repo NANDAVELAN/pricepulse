@@ -5,6 +5,7 @@ const VIEW_LABELS = {
   billing: "Billing & POS",
   inventory: "Inventory",
   sales: "Sales",
+  pricing: "Pricing",
 };
 
 function formatClock() {

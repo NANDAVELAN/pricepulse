@@ -9,7 +9,9 @@ A retail pricing and sales analytics project on AWS. Store data moves through a 
 - **Store Console:** overview, inventory, sales and billing screens for each store.
 - **POS billing:** calculates discount, GST at each product's own rate and round-off, then publishes each completed bill as an event.
 - **Batch pipeline:** cleans 12 source datasets (about 700,000 rows) and loads a Redshift warehouse.
+- **Data:** 50 real grocery products with real names, brands and pack sizes. Their costs, stock, customers and sales history are simulated.
 - **Streaming pipeline:** carries POS bills from the till to Redshift in small batches.
+- **Price sync:** press **Sync prices** to read competitor prices from spencers.in and reprice the selected store with a small sales model. Undo reverses the last sync.
 - **Chat:** turns a question into read-only SQL through Hugging Face, with OpenRouter as the fallback.
 
 ## Architecture
@@ -31,6 +33,11 @@ flowchart LR
         L --> BS[(S3 Bronze: JSON bills)]
         BS -->|Glue: POS stream to Redshift| R
     end
+    subgraph Price sync
+        WEB[spencers.in] -->|crawl on button press| API
+        API -->|competitor prices| PL[Lambda: model + price limits]
+        PL --> R
+    end
     UI[React console] <--> API
     R -->|Redshift Data API| API
 ```
@@ -41,7 +48,7 @@ Step Functions runs the Glue jobs. The POS loader also writes Silver and Gold co
 
 ![Original PricePulse AWS architecture blueprint](pipeline1.png)
 
-This blueprint is the project's starting point, not a picture of what is deployed. For example, it shows Kinesis and Flink where this version uses SNS, SQS and Lambda. QuickSight, SageMaker, Bedrock and API Gateway are not built.
+This blueprint is the project's starting point, not a picture of what is deployed. For example, it shows Kinesis and Flink where this version uses SNS, SQS and Lambda. The price model runs inside a Lambda instead of SageMaker. QuickSight, Bedrock and API Gateway are not built.
 
 ## Run it locally
 
@@ -73,7 +80,7 @@ In Git Bash on Windows, use `./start.sh --mode mock`.
 2. In `store-console/backend/.env`, set `DATA_MODE=aws` and `SNS_TOPIC_ARN`. For chat, also set `HF_TOKEN` or `OPENROUTER_API_KEY`.
 3. Run `.\start.ps1`. It opens `aws login` if your session has expired.
 
-In AWS mode, pressing **Bill** publishes a real message to SNS.
+In AWS mode, pressing **Bill** publishes a real message to SNS, and **Sync prices** changes real prices in Redshift. A sync takes about 4 minutes; keep the app running until it finishes.
 
 ## Tests
 
@@ -91,7 +98,8 @@ The tests use fake AWS clients, so they never contact AWS. The Glue scripts have
 | Path | Contents |
 |---|---|
 | `glue_scripts/` | The three Glue jobs: two batch, one for POS bills |
-| `lambda_functions/` | The Lambda that saves each POS bill to S3 |
+| `lambda_functions/` | Two Lambdas: one saves each POS bill to S3, one sets prices after a sync |
+| `ml/` | Trains the price model from Redshift (`pip install -r ml/requirements.txt`, then `python ml/train_price_model.py`) |
 | `store-console/backend/` | FastAPI app, with mock and AWS modes |
 | `store-console/frontend/` | React console |
 | `raw_bronze_schema_profile.md` | Profile of the 12 source datasets |

@@ -43,6 +43,16 @@ const NAV_ITEMS = [
       </svg>
     ),
   },
+  {
+    id: "pricing",
+    label: "Pricing",
+    icon: (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="M3 12V3h9l9 9-9 9z" />
+        <circle cx="7.5" cy="7.5" r="1.5" />
+      </svg>
+    ),
+  },
 ];
 
 export default function Sidebar({ activeView, onNavigate, lowCount, sourceMeta }) {

@@ -2,22 +2,22 @@
 
 - **Workspace Root:** `c:/PROJECTS/pricepulse`
 - **Total CSV Datasets Profiled:** 12 *(excluding accidental duplicate `bronze/order_lines .csv`)*
-- **Total Rows Across All Datasets:** 698,719
-- **Total Size on Disk:** 73.73 MB (77,314,040 bytes)
+- **Total Rows Across All Datasets:** 696,769
+- **Total Size on Disk:** 73.94 MB (77,528,574 bytes)
 - **Encoding & Structure:** All 12 files are `utf-8-sig` encoded, comma-delimited, with `0` malformed rows and `0` exact full-row duplicates within any single file.
 
 ## 1. Dataset Inventory Summary
 
 | # | Relative Path | File Size | Rows | Columns | Primary Key Candidate(s) | Filename / Ingestion Notes |
 |---:|---|---:|---:|---:|---|---|
-| 1 | `bronze/competitor_prices.csv` | 10.98 MB | 100,000 | 10 | `observation_id` | Clean |
+| 1 | `bronze/competitor_prices.csv` | 11.02 MB | 100,000 | 10 | `observation_id` | Clean |
 | 2 | `bronze/customers .csv` | 1.92 MB | 25,000 | 8 | `customer_id`, `email` | Trailing space before `.csv` |
 | 3 | `bronze/inventory_snapshots.csv` | 4.34 MB | 50,000 | 8 | `snapshot_id` | Clean |
-| 4 | `bronze/order_lines.csv` | 29.30 MB | 299,921 | 11 | `order_line_id` | Clean |
-| 5 | `bronze/orders .csv` | 14.31 MB | 100,000 | 14 | `order_id` | Trailing space before `.csv` |
-| 6 | `bronze/payments.csv` | 10.63 MB | 100,000 | 9 | `payment_id`, `order_id`, `provider_reference` | Clean |
-| 7 | `bronze/price_changes.csv` | 17.38 KB | 195 | 7 | `price_change_id`, `effective_timestamp` | Clean |
-| 8 | `bronze/products .csv` | 254.81 KB | 2,000 | 13 | `product_id`, `sku`, `product_name` | Trailing space before `.csv` |
+| 4 | `bronze/order_lines.csv` | 29.56 MB | 299,921 | 11 | `order_line_id` | Clean |
+| 5 | `bronze/orders .csv` | 14.42 MB | 100,000 | 14 | `order_id` | Trailing space before `.csv` |
+| 6 | `bronze/payments.csv` | 10.66 MB | 100,000 | 9 | `payment_id`, `order_id`, `provider_reference` | Clean |
+| 7 | `bronze/price_changes.csv` | 17.53 KB | 195 | 7 | `price_change_id`, `effective_timestamp` | Clean |
+| 8 | `bronze/products .csv` | 7.49 KB | 50 | 13 | `product_id`, `sku`, `product_name` | Trailing space before `.csv` |
 | 9 | `bronze/promotions.csv` | 17.06 KB | 250 | 8 | `promotion_id`, `promotion_name` | Clean |
 | 10 | `bronze/returns.csv` | 1.96 MB | 21,028 | 7 | `return_id`, `order_id` | Clean |
 | 11 | `bronze/stores.csv` | 2.07 KB | 25 | 8 | `store_id`, `store_name`, `opened_date` | Clean |
@@ -31,7 +31,7 @@
 |---|---|---|---|---|
 | `bronze/stores.csv` | `store_id` (25) | `store_name`, `opened_date` | — | Parent dimension for 4 tables |
 | `bronze/suppliers.csv` | `supplier_id` (300) | `supplier_name` | — | Parent dimension for `products .csv` |
-| `bronze/products .csv` | `product_id` (2,000) | `sku`, `product_name` | `supplier_id` -> `suppliers.csv` | 100% match (300/300 suppliers) |
+| `bronze/products .csv` | `product_id` (50) | `sku`, `product_name` | `supplier_id` -> `suppliers.csv` | 100% match (39 of 300 suppliers used) |
 | `bronze/customers .csv` | `customer_id` (25,000) | `email` | — | Parent dimension for `orders .csv`, `returns.csv` |
 | `bronze/promotions.csv` | `promotion_id` (250) | `promotion_name` | — | Parent dimension for `orders .csv`, `order_lines.csv` |
 | `bronze/orders .csv` | `order_id` (100,000) | — | `customer_id` -> `customers .csv` (12.03% null)<br>`store_id` -> `stores.csv`<br>`promotion_id` -> `promotions.csv` (81.97% null) | 0 orphan FKs for non-null rows |
@@ -40,7 +40,7 @@
 | `bronze/returns.csv` | `return_id` (21,028) | `order_id` | `order_id` -> `orders .csv`<br>`customer_id` -> `customers .csv` (12.09% null) | 0 orphan FKs |
 | `bronze/inventory_snapshots.csv` | `snapshot_id` (50,000) | — | `store_id` -> `stores.csv`<br>`product_id` -> `products .csv` | 0 orphan FKs |
 | `bronze/competitor_prices.csv` | `observation_id` (100,000) | — | `product_id` -> `products .csv`<br>`store_id` -> `stores.csv`<br>*(degenerate dim `competitor_id`)* | 0 orphan FKs |
-| `bronze/price_changes.csv` | `price_change_id` (195) | `effective_timestamp` | `product_id` -> `products .csv` (187/2,000)<br>`store_id` -> `stores.csv` (25/25) | 0 orphan FKs |
+| `bronze/price_changes.csv` | `price_change_id` (195) | `effective_timestamp` | `product_id` -> `products .csv` (50/50)<br>`store_id` -> `stores.csv` (25/25) | 0 orphan FKs |
 
 ## 3. Major Data Quality Flags for Bronze-to-Silver Glue PySpark
 
@@ -56,9 +56,9 @@
 ### 4.1 `bronze/competitor_prices.csv`
 
 - **Relative Path:** `bronze/competitor_prices.csv`
-- **File Size:** 10.98 MB (11,514,699 bytes)
+- **File Size:** 11.02 MB (11,553,137 bytes)
 - **Total Rows:** 100,000 | **Column Count:** 10
-- **SHA-256:** `a8951dab54c23b89922036e49ab89deb82dce8fd8ff1b46a6f18da16fa87936b`
+- **SHA-256:** `8a768244c1cf7b1f03414b1e2df1e3bb21e07dabfaeffb2950b579601d63fab3`
 - **Row Integrity:** 0 malformed rows, 0 exact duplicate rows
 
 | # | Exact Column Name | Standardization Notes | Inferred Type | Null / Empty Count (%) | Distinct Values | Sample Values |
@@ -66,10 +66,10 @@
 | 1 | `observation_id` | Clean `snake_case` | string | 0 (0.00%) | 100,000 | `CP_0F44E3006189`, `CP_29AB7F551B5E`, `CP_05693A213EEE`, `CP_41027141C208` |
 | 2 | `competitor_id` | Clean `snake_case` | string | 0 (0.00%) | 20 | `COMP007`, `COMP009`, `COMP004`, `COMP006` |
 | 3 | `competitor_name` | Clean `snake_case` | string | 0 (0.00%) | 20 | `Competitor 18`, `Competitor 17`, `Competitor 07`, `Competitor 05` |
-| 4 | `product_id` | Clean `snake_case` | string | 0 (0.00%) | 2,000 | `PRD001037`, `PRD000674`, `PRD001207`, `PRD001709` |
+| 4 | `product_id` | Clean `snake_case` | string | 0 (0.00%) | 50 | `PRD000024`, `PRD000035`, `PRD000029`, `PRD000042` |
 | 5 | `store_id` | Clean `snake_case` | string | 0 (0.00%) | 25 | `ST0023`, `ST0010`, `ST0009`, `ST0024` |
 | 6 | `observed_at` | Clean `snake_case` | timestamp | 0 (0.00%) | 8,784 | `2026-08-25T00:56:09.424336+00:00`, `2026-03-17T15:56:09.424336+00:00`, `2026-10-23T23:56:09.424336+00:00`, `2026-06-12T00:56:09.424336+00:00` |
-| 7 | `competitor_price` | Clean `snake_case` | decimal/float | 0 (0.00%) | 17,949 | `3.42`, `82.36`, `93.43`, `14.24` |
+| 7 | `competitor_price` | Clean `snake_case` | decimal/float | 0 (0.00%) | 33,153 | `117.28`, `61.99`, `99.2`, `307.53` |
 | 8 | `currency` | Clean `snake_case` | string | 0 (0.00%) | 1 | `INR` |
 | 9 | `availability` | Clean `snake_case` | string | 0 (0.00%) | 3 | `UNKNOWN`, `IN_STOCK`, `OUT_OF_STOCK` |
 | 10 | `source` | Clean `snake_case` | string | 0 (0.00%) | 4 | `CSV`, `WEB_FEED`, `API`, `MANUAL` |
@@ -80,7 +80,7 @@
 - **Degenerate Dimension:** `competitor_id` (20 distinct) pairs 1:1 with `competitor_name` (20 distinct)
 
 #### Data Quality Flags for Silver Layer
-- `competitor_price` ranges from `0.41` to `194.59` (0 negative, 0 zero).
+- `competitor_price` ranges from `18.65` to `1,388.22` (0 negative, 0 zero).
 - `observed_at` spans `2025-11-02` to `2026-11-03` in uniform ISO-8601 UTC format.
 - `currency` is constant (`INR` across all 100,000 rows).
 - `availability` contains `UNKNOWN` alongside `IN_STOCK` / `OUT_OF_STOCK` — handle `UNKNOWN` explicitly in Silver.
@@ -118,7 +118,7 @@
 - **Relative Path:** `bronze/inventory_snapshots.csv`
 - **File Size:** 4.34 MB (4,552,464 bytes)
 - **Total Rows:** 50,000 | **Column Count:** 8
-- **SHA-256:** `aec650b244366d666cb5df453485642be40341c488cd6ccef812837cca1523be`
+- **SHA-256:** `0c9cb3879073103a10547612ac3791d04702d4cc0c150a70eb33b4472ca9bdbd`
 - **Row Integrity:** 0 malformed rows, 0 exact duplicate rows
 
 | # | Exact Column Name | Standardization Notes | Inferred Type | Null / Empty Count (%) | Distinct Values | Sample Values |
@@ -126,7 +126,7 @@
 | 1 | `snapshot_id` | Clean `snake_case` | string | 0 (0.00%) | 50,000 | `INV_CD5E8DD59DB3`, `INV_5C9D516AD81F`, `INV_95916DF3F58F`, `INV_8B69A3A593A6` |
 | 2 | `snapshot_timestamp` | Clean `snake_case` | timestamp | 0 (0.00%) | 49,976 | `2025-07-27T10:09:45.424336+00:00`, `2026-03-06T17:56:06.424336+00:00`, `2025-01-31T22:02:04.424336+00:00`, `2026-01-28T03:24:06.424336+00:00` |
 | 3 | `store_id` | Clean `snake_case` | string | 0 (0.00%) | 25 | `ST0011`, `ST0016`, `ST0009`, `ST0025` |
-| 4 | `product_id` | Clean `snake_case` | string | 0 (0.00%) | 2,000 | `PRD000322`, `PRD001205`, `PRD000198`, `PRD000269` |
+| 4 | `product_id` | Clean `snake_case` | string | 0 (0.00%) | 50 | `PRD000001`, `PRD000002`, `PRD000003`, `PRD000004` |
 | 5 | `on_hand_qty` | Clean `snake_case` | integer | 0 (0.00%) | 301 | `24`, `227`, `102`, `110` |
 | 6 | `reserved_qty` | Clean `snake_case` | integer | 0 (0.00%) | 21 | `20`, `13`, `12`, `0` |
 | 7 | `reorder_point` | Clean `snake_case` | integer | 0 (0.00%) | 46 | `14`, `26`, `34`, `25` |
@@ -144,21 +144,21 @@
 ### 4.4 `bronze/order_lines.csv`
 
 - **Relative Path:** `bronze/order_lines.csv`
-- **File Size:** 29.30 MB (30,720,824 bytes)
+- **File Size:** 29.56 MB (30,992,857 bytes)
 - **Total Rows:** 299,921 | **Column Count:** 11
-- **SHA-256:** `0dcb06030a3977d4a6c849eabb43b000d2b6d1a6680b3f6896986fc431226b64`
+- **SHA-256:** `c3f614080bab51b4ee9426838d1da5a7d9b3103be471752d214e96361dd7b3cf`
 - **Row Integrity:** 0 malformed rows, 0 exact duplicate rows
 
 | # | Exact Column Name | Standardization Notes | Inferred Type | Null / Empty Count (%) | Distinct Values | Sample Values |
 |---:|---|---|---|---:|---:|---|
 | 1 | `order_line_id` | Clean `snake_case` | string | 0 (0.00%) | 299,921 | `ORD000000001-L01`, `ORD000000001-L02`, `ORD000000001-L03`, `ORD000000001-L04` |
 | 2 | `order_id` | Clean `snake_case` | string | 0 (0.00%) | 100,000 | `ORD000000001`, `ORD000000002`, `ORD000000003`, `ORD000000004` |
-| 3 | `product_id` | Clean `snake_case` | string | 0 (0.00%) | 2,000 | `PRD001750`, `PRD000752`, `PRD001380`, `PRD001909` |
+| 3 | `product_id` | Clean `snake_case` | string | 0 (0.00%) | 50 | `PRD000029`, `PRD000041`, `PRD000021`, `PRD000009` |
 | 4 | `line_number` | Clean `snake_case` | integer | 0 (0.00%) | 5 | `1`, `2`, `3`, `4` |
-| 5 | `quantity` | Clean `snake_case` | integer | 0 (0.00%) | 6 | `6`, `5`, `3`, `2` |
-| 6 | `unit_price` | Clean `snake_case` | decimal/float | 0 (0.00%) | 16,000 | `136.53`, `25.05`, `116.06`, `108.82` |
-| 7 | `discount_amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 11,776 | `40.96`, `18.79`, `29.02`, `32.65` |
-| 8 | `line_amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 63,803 | `778.22`, `106.46`, `551.28`, `293.81` |
+| 5 | `quantity` | Clean `snake_case` | integer | 0 (0.00%) | 6 | `6`, `5`, `4`, `2` |
+| 6 | `unit_price` | Clean `snake_case` | decimal/float | 0 (0.00%) | 31,769 | `97.29`, `57.75`, `239.29`, `91.69` |
+| 7 | `discount_amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 23,289 | `29.19`, `51.98`, `59.83`, `36.68` |
+| 8 | `line_amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 106,880 | `554.55`, `294.52`, `1136.62`, `330.08` |
 | 9 | `currency` | Clean `snake_case` | string | 0 (0.00%) | 1 | `INR` |
 | 10 | `promotion_id` | Clean `snake_case` | string | 245,737 (81.93%) | 250 | `PROMO00022`, `PROMO00070`, `PROMO00242`, `PROMO00059` |
 | 11 | `source_updated_at` | Clean `snake_case` | timestamp | 0 (0.00%) | 99,920 | `2025-05-18T05:35:53.424336+00:00`, `2025-07-27T10:09:45.424336+00:00`, `2026-08-26T17:25:26.424336+00:00`, `2026-03-06T17:56:06.424336+00:00` |
@@ -174,9 +174,9 @@
 ### 4.5 `bronze/orders .csv`
 
 - **Relative Path:** `bronze/orders .csv`
-- **File Size:** 14.31 MB (15,008,978 bytes)
+- **File Size:** 14.42 MB (15,120,344 bytes)
 - **Total Rows:** 100,000 | **Column Count:** 14
-- **SHA-256:** `bf0075978040e0d7fc4e060f575d54ee2a09b25d51ff87ee969d03643fd09a9a`
+- **SHA-256:** `46405d3afafc19e7f73289cfcaf6f841615dce1a93f8df1824020c7d88d19053`
 - **Row Integrity:** 0 malformed rows, 0 exact duplicate rows
 
 | # | Exact Column Name | Standardization Notes | Inferred Type | Null / Empty Count (%) | Distinct Values | Sample Values |
@@ -188,10 +188,10 @@
 | 5 | `order_status` | Clean `snake_case` | string | 0 (0.00%) | 3 | `COMPLETED`, `REFUNDED`, `CANCELLED` |
 | 6 | `channel` | Clean `snake_case` | string | 0 (0.00%) | 3 | `MOBILE`, `POS`, `WEB` |
 | 7 | `currency` | Clean `snake_case` | string | 0 (0.00%) | 1 | `INR` |
-| 8 | `subtotal` | Clean `snake_case` | decimal/float | 0 (0.00%) | 74,235 | `1729.77`, `615.13`, `26.45`, `174.96` |
-| 9 | `tax_amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 10,510 | `86.49`, `30.76`, `1.32`, `8.75` |
+| 8 | `subtotal` | Clean `snake_case` | decimal/float | 0 (0.00%) | 86,261 | `2315.77`, `1419.31`, `333.56`, `577.56` |
+| 9 | `tax_amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 22,468 | `115.79`, `70.97`, `16.68`, `28.88` |
 | 10 | `shipping_amount` | Clean `snake_case` | integer | 0 (0.00%) | 3 | `0`, `40`, `80` |
-| 11 | `total_amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 74,472 | `1816.26`, `645.89`, `27.77`, `183.71` |
+| 11 | `total_amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 86,261 | `2431.56`, `1490.28`, `350.24`, `606.44` |
 | 12 | `promotion_id` | Clean `snake_case` | string | 81,965 (81.97%) | 250 | `PROMO00022`, `PROMO00070`, `PROMO00242`, `PROMO00059` |
 | 13 | `source_system` | Clean `snake_case` | string | 0 (0.00%) | 3 | `POS_V1`, `MOBILE_APP`, `WEB_STORE` |
 | 14 | `updated_at` | Clean `snake_case` | timestamp | 0 (0.00%) | 99,930 | `2025-05-18T09:12:53.424336+00:00`, `2025-07-27T13:33:45.424336+00:00`, `2026-08-26T17:34:26.424336+00:00`, `2026-03-06T21:38:06.424336+00:00` |
@@ -210,9 +210,9 @@
 ### 4.6 `bronze/payments.csv`
 
 - **Relative Path:** `bronze/payments.csv`
-- **File Size:** 10.63 MB (11,141,399 bytes)
+- **File Size:** 10.66 MB (11,179,477 bytes)
 - **Total Rows:** 100,000 | **Column Count:** 9
-- **SHA-256:** `7cf7d2a90d277bbf3019e7a415414f3bf0a9581ea847528d61e289586afdc91c`
+- **SHA-256:** `9fa34487881a448832cb22bd93c41fc2af8a8d080de4f59bed8f4a64a669152a`
 - **Row Integrity:** 0 malformed rows, 0 exact duplicate rows
 
 | # | Exact Column Name | Standardization Notes | Inferred Type | Null / Empty Count (%) | Distinct Values | Sample Values |
@@ -221,7 +221,7 @@
 | 2 | `order_id` | Clean `snake_case` | string | 0 (0.00%) | 100,000 | `ORD000000001`, `ORD000000002`, `ORD000000003`, `ORD000000004` |
 | 3 | `payment_method` | Clean `snake_case` | string | 0 (0.00%) | 5 | `CASH`, `WALLET`, `UPI`, `GIFT_CARD` |
 | 4 | `payment_status` | Clean `snake_case` | string | 0 (0.00%) | 3 | `FAILED`, `REFUNDED`, `CAPTURED` |
-| 5 | `amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 74,472 | `1816.26`, `645.89`, `27.77`, `183.71` |
+| 5 | `amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 86,261 | `2431.56`, `1490.28`, `350.24`, `606.44` |
 | 6 | `currency` | Clean `snake_case` | string | 0 (0.00%) | 1 | `INR` |
 | 7 | `provider` | Clean `snake_case` | string | 0 (0.00%) | 4 | `UPI`, `CASH_REGISTER`, `RAZORPAY`, `STRIPE` |
 | 8 | `payment_timestamp` | Clean `snake_case` | timestamp | 0 (0.00%) | 99,920 | `2025-05-18T05:35:53.424336+00:00`, `2025-07-27T10:09:45.424336+00:00`, `2026-08-26T17:25:26.424336+00:00`, `2026-03-06T17:56:06.424336+00:00` |
@@ -233,25 +233,25 @@
 - **Foreign Key:** `order_id` -> `orders .csv`
 
 #### Data Quality Flags for Silver Layer
-- `amount` ranges from `0.55` to `3,392.82` (matches `orders .csv.total_amount`, inheriting the excluded `shipping_amount` behavior).
+- `amount` ranges from `17.77` to `11,425.55` (matches `orders .csv.total_amount`, inheriting the excluded `shipping_amount` behavior).
 - `payment_timestamp` spans `2024-11-03` to `2026-11-03` in ISO-8601 UTC.
 - No nulls, no duplicate keys, no malformed rows.
 
 ### 4.7 `bronze/price_changes.csv`
 
 - **Relative Path:** `bronze/price_changes.csv`
-- **File Size:** 17.38 KB (17,798 bytes)
+- **File Size:** 17.53 KB (17,951 bytes)
 - **Total Rows:** 195 | **Column Count:** 7
-- **SHA-256:** `a5537ff3a59f7f3040317bb1e90846286a29de04e8eb2a641c03130952acbd98`
+- **SHA-256:** `09b8ca52fd465a63058bbc36f069f13522dc2d4ebd3c9057058035a7eff1beed`
 - **Row Integrity:** 0 malformed rows, 0 exact duplicate rows
 
 | # | Exact Column Name | Standardization Notes | Inferred Type | Null / Empty Count (%) | Distinct Values | Sample Values |
 |---:|---|---|---|---:|---:|---|
 | 1 | `price_change_id` | Clean `snake_case` | string | 0 (0.00%) | 195 | `PC_C47B3E19F57D`, `PC_56503DD57E33`, `PC_9F3B2B66189A`, `PC_B54D1BF6824B` |
-| 2 | `product_id` | Clean `snake_case` | string | 0 (0.00%) | 187 | `PRD001248`, `PRD001813`, `PRD001150`, `PRD001771` |
+| 2 | `product_id` | Clean `snake_case` | string | 0 (0.00%) | 50 | `PRD000001`, `PRD000021`, `PRD000012`, `PRD000031` |
 | 3 | `store_id` | Clean `snake_case` | string | 0 (0.00%) | 25 | `ST0024`, `ST0002`, `ST0004`, `ST0019` |
-| 4 | `old_price` | Clean `snake_case` | decimal/float | 0 (0.00%) | 187 | `53.18`, `105.78`, `3.3`, `117.56` |
-| 5 | `new_price` | Clean `snake_case` | decimal/float | 0 (0.00%) | 193 | `49.52`, `99.73`, `3.0`, `112.92` |
+| 4 | `old_price` | Clean `snake_case` | decimal/float | 0 (0.00%) | 193 | `126.81`, `226.12`, `170.78`, `34.73` |
+| 5 | `new_price` | Clean `snake_case` | decimal/float | 0 (0.00%) | 194 | `118.08`, `213.19`, `155.25`, `33.36` |
 | 6 | `effective_timestamp` | Clean `snake_case` | timestamp | 0 (0.00%) | 195 | `2026-04-29T21:34:44.424336+00:00`, `2026-03-28T06:10:55.424336+00:00`, `2026-04-14T06:07:22.424336+00:00`, `2025-06-05T14:33:42.424336+00:00` |
 | 7 | `reason` | Clean `snake_case` | string | 0 (0.00%) | 4 | `PROMOTION`, `MANUAL`, `COST_CHANGE`, `COMPETITOR_MATCH` |
 
@@ -261,43 +261,43 @@
 - **Foreign Keys:** `product_id` -> `products .csv`, `store_id` -> `stores.csv`
 
 #### Data Quality Flags for Silver Layer
-- Covers `187` of `2,000` products across all `25` stores.
-- `old_price` (`1.60`–`149.89`) and `new_price` (`1.32`–`176.30`) are clean decimals with 0 nulls.
+- Covers all `50` products across all `25` stores.
+- `old_price` (`22.44`–`1,225.42`) and `new_price` (`19.59`–`1,467.86`) are clean decimals with 0 nulls.
 - `effective_timestamp` spans `2024-11-07` to `2026-10-19` in ISO-8601 UTC.
 
 ### 4.8 `bronze/products .csv`
 
 - **Relative Path:** `bronze/products .csv`
-- **File Size:** 254.81 KB (260,929 bytes)
-- **Total Rows:** 2,000 | **Column Count:** 13
-- **SHA-256:** `d6fb4474bb8b4525b085e82f18c9b79a2b240b65c42cd8a5ecc5f0df918997af`
+- **File Size:** 7.49 KB (7,673 bytes)
+- **Total Rows:** 50 | **Column Count:** 13
+- **SHA-256:** `3fb1aa6a6c6992db05aa4429e853e4a973e2eaf10402b71ca3e1282ae1a8433a`
 - **Row Integrity:** 0 malformed rows, 0 exact duplicate rows
 
 | # | Exact Column Name | Standardization Notes | Inferred Type | Null / Empty Count (%) | Distinct Values | Sample Values |
 |---:|---|---|---|---:|---:|---|
-| 1 | `product_id` | Clean `snake_case` | string | 0 (0.00%) | 2,000 | `PRD000001`, `PRD000002`, `PRD000003`, `PRD000004` |
-| 2 | `sku` | Clean `snake_case` | string | 0 (0.00%) | 2,000 | `SKU-000001`, `SKU-000002`, `SKU-000003`, `SKU-000004` |
-| 3 | `product_name` | Clean `snake_case` | string | 0 (0.00%) | 2,000 | `Sourdough Bread #1`, `Arabica Coffee #2`, `Cheddar Cheese #3`, `Sparkling Water #4` |
-| 4 | `category` | Clean `snake_case` | string | 0 (0.00%) | 10 | `Dairy`, `Frozen`, `Pantry`, `Grocery` |
-| 5 | `brand` | Clean `snake_case` | string | 0 (0.00%) | 80 | `Brand-056`, `Brand-053`, `Brand-065`, `Brand-074` |
-| 6 | `supplier_id` | Clean `snake_case` | string | 0 (0.00%) | 300 | `SUP00050`, `SUP00182`, `SUP00109`, `SUP00116` |
-| 7 | `unit_cost` | Clean `snake_case` | decimal/float | 0 (0.00%) | 1,776 | `80.88`, `59.08`, `21.86`, `37.31` |
-| 8 | `list_price` | Clean `snake_case` | decimal/float | 0 (0.00%) | 1,864 | `124.85`, `84.47`, `53.07`, `55.45` |
+| 1 | `product_id` | Clean `snake_case` | string | 0 (0.00%) | 50 | `PRD000001`, `PRD000002`, `PRD000003`, `PRD000004` |
+| 2 | `sku` | Clean `snake_case` | string | 0 (0.00%) | 50 | `SKU-000001`, `SKU-000002`, `SKU-000003`, `SKU-000004` |
+| 3 | `product_name` | Clean `snake_case` | string | 0 (0.00%) | 50 | `Colgate Strong Teeth Toothpaste 200 g`, `Pears Pure & Gentle Bathing Bar 100 g`, `Dove Cream Beauty Bathing Bar 100 g`, `Head & Shoulders Cool Menthol Shampoo 340 ml` |
+| 4 | `category` | Clean `snake_case` | string | 0 (0.00%) | 10 | `Personal Care`, `Frozen`, `Grocery`, `Pantry` |
+| 5 | `brand` | Clean `snake_case` | string | 0 (0.00%) | 39 | `Colgate`, `Pears`, `Dove`, `Head & Shoulders` |
+| 6 | `supplier_id` | Clean `snake_case` | string | 0 (0.00%) | 39 | `SUP00204`, `SUP00038`, `SUP00034`, `SUP00235` |
+| 7 | `unit_cost` | Clean `snake_case` | decimal/float | 0 (0.00%) | 50 | `102.02`, `41.61`, `48.56`, `281.07` |
+| 8 | `list_price` | Clean `snake_case` | decimal/float | 0 (0.00%) | 39 | `135.0`, `49.0`, `60.0`, `363.0` |
 | 9 | `currency` | Clean `snake_case` | string | 0 (0.00%) | 1 | `INR` |
-| 10 | `tax_rate` | Clean `snake_case` | decimal/float | 0 (0.00%) | 4 | `0.12`, `0`, `0.18`, `0.05` |
-| 11 | `unit` | Clean `snake_case` | string | 0 (0.00%) | 4 | `kg`, `each`, `litre`, `pack` |
-| 12 | `is_active` | Clean `snake_case` | boolean | 0 (0.00%) | 2 | `true`, `false` |
-| 13 | `created_at` | Clean `snake_case` | timestamp | 0 (0.00%) | 1,266 | `2023-06-21T03:56:09.424336+00:00`, `2023-05-24T03:56:09.424336+00:00`, `2024-10-17T03:56:09.424336+00:00`, `2025-09-30T03:56:09.424336+00:00` |
+| 10 | `tax_rate` | Clean `snake_case` | decimal/float | 0 (0.00%) | 4 | `0.05`, `0.18`, `0`, `0.12` |
+| 11 | `unit` | Clean `snake_case` | string | 0 (0.00%) | 3 | `pack`, `litre`, `kg` |
+| 12 | `is_active` | Clean `snake_case` | boolean | 0 (0.00%) | 1 | `true` |
+| 13 | `created_at` | Clean `snake_case` | timestamp | 0 (0.00%) | 49 | `2024-04-22T03:56:09.424336+00:00`, `2024-10-27T03:56:09.424336+00:00`, `2023-02-28T03:56:09.424336+00:00`, `2024-10-29T03:56:09.424336+00:00` |
 
 #### Candidate Keys & Relationships
-- **Primary Key:** `product_id` (2,000 unique, 0 nulls)
-- **Alternate Unique Keys:** `sku` (2,000 unique), `product_name` (2,000 unique)
-- **Foreign Key:** `supplier_id` -> `suppliers.csv` (300/300 matched)
+- **Primary Key:** `product_id` (50 unique, 0 nulls)
+- **Alternate Unique Keys:** `sku` (50 unique), `product_name` (50 unique)
+- **Foreign Key:** `supplier_id` -> `suppliers.csv` (all matched; 39 of 300 suppliers used)
 
 #### Data Quality Flags for Silver Layer
 - **Filename Issue:** Trailing space in filename (`products .csv`).
-- `unit_cost` (`0.25`–`111.30`) is strictly `< list_price` (`0.57`–`149.94`) for all 2,000 products (`0` negative-margin items).
-- `tax_rate` has 4 distinct values (`0`, `0.05`, `0.12`, `0.18`), with `509` zero-tax items.
+- `unit_cost` (`17.39`–`894.11`) is strictly `< list_price` (`23.00`–`1,146.00`) for all 50 products (`0` negative-margin items).
+- `tax_rate` has 4 distinct values (`0`, `0.05`, `0.12`, `0.18`), with `8` zero-tax items.
 - `currency` is constant (`INR`).
 
 ### 4.9 `bronze/promotions.csv`
@@ -330,9 +330,9 @@
 ### 4.10 `bronze/returns.csv`
 
 - **Relative Path:** `bronze/returns.csv`
-- **File Size:** 1.96 MB (2,051,321 bytes)
+- **File Size:** 1.96 MB (2,059,043 bytes)
 - **Total Rows:** 21,028 | **Column Count:** 7
-- **SHA-256:** `e7528a2cb21395abaf60c453b5a33bc7397ea755325d1fc9623b19690c709193`
+- **SHA-256:** `effe3a978a2535edea88f9898a4153281764774cf9e864b99be6df0afaf36423`
 - **Row Integrity:** 0 malformed rows, 0 exact duplicate rows
 
 | # | Exact Column Name | Standardization Notes | Inferred Type | Null / Empty Count (%) | Distinct Values | Sample Values |
@@ -342,7 +342,7 @@
 | 3 | `customer_id` | Clean `snake_case` | string | 2,542 (12.09%) | 13,173 | `CUS0003490`, `CUS0017089`, `CUS0024263`, `CUS0007267` |
 | 4 | `return_timestamp` | Clean `snake_case` | timestamp | 0 (0.00%) | 21,024 | `2025-07-29T10:09:45.424336+00:00`, `2025-02-15T22:02:04.424336+00:00`, `2026-04-10T07:55:47.424336+00:00`, `2025-07-08T11:39:58.424336+00:00` |
 | 5 | `reason` | Clean `snake_case` | string | 0 (0.00%) | 5 | `WRONG_ITEM`, `QUALITY`, `CUSTOMER_CHANGED_MIND`, `EXPIRED` |
-| 6 | `refund_amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 19,113 | `375.1`, `931.21`, `205.48`, `391.19` |
+| 6 | `refund_amount` | Clean `snake_case` | decimal/float | 0 (0.00%) | 20,076 | `865.48`, `2026.68`, `1025.76`, `725.21` |
 | 7 | `return_status` | Clean `snake_case` | string | 0 (0.00%) | 4 | `REQUESTED`, `COMPLETED`, `REJECTED`, `APPROVED` |
 
 #### Candidate Keys & Relationships
@@ -352,7 +352,7 @@
 
 #### Data Quality Flags for Silver Layer
 - `customer_id` is empty (`""`) in `2,542` rows (`12.09%`), corresponding to guest orders — convert `""` to `NULL`.
-- `refund_amount` ranges from `0.76` to `2,756.46` with 0 nulls.
+- `refund_amount` ranges from `6.42` to `10,824.37` with 0 nulls.
 - `return_timestamp` spans `2024-11-04` to `2026-12-01` in ISO-8601 UTC.
 
 ### 4.11 `bronze/stores.csv`
