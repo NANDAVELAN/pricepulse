@@ -61,10 +61,18 @@ def sync_catalog(df: DataFrame, database: str, table_name: str, location: str, p
     spark.sql(f"MSCK REPAIR TABLE {database}.{table_name}")  # register new bill_date folders
 
 
-def publish_gold_s3(silver_name: str, gold_name: str, key: str, dates: list):
-    """Rebuild the Gold S3 partitions for the dates in this batch, with exactly one row per key."""
+def publish_gold_s3(silver_name: str, gold_name: str, key: str, dates: list, order_cols: list = None):
+    """Rebuild the Gold S3 partitions for the dates in this batch, with exactly one row per key.
+
+    order_cols decides which copy to keep (first wins); without it, any copy is kept.
+    """
     silver = spark.read.parquet(f"{SILVER_ROOT}/{silver_name}/").filter(F.col("bill_date").isin(dates))
-    gold = silver.dropDuplicates([key])  # Silver may hold a repeat after a retried run; Gold must not
+    # Silver may hold a repeat after a retried run; Gold must not
+    if order_cols:
+        newest = Window.partitionBy(key).orderBy(*order_cols)
+        gold = silver.withColumn("_rn", F.row_number().over(newest)).filter("_rn = 1").drop("_rn")
+    else:
+        gold = silver.dropDuplicates([key])
     path = f"{GOLD_ROOT}/{gold_name}/"
     gold.write.mode("overwrite").partitionBy("bill_date").parquet(path)  # dynamic: only these dates
     sync_catalog(gold, GOLD_DB, gold_name, path, ["bill_date"])
@@ -178,7 +186,9 @@ else:
 
     # ---------- Gold copy in S3 (lakehouse): rebuild only the days touched by this batch ----------
     touched_dates = [r["bill_date"] for r in bills_out.select("bill_date").distinct().collect()]
-    publish_gold_s3("pos_bills", "gold_fact_pos_bills", "event_id", touched_dates)
+    publish_gold_s3("pos_bills", "gold_fact_pos_bills", "event_id", touched_dates,
+                    [F.col("event_ts").desc(), F.col("ingested_at").desc()])
+    # pos_bill_lines has no timestamp column, so it cannot be sorted by newest
     publish_gold_s3("pos_bill_lines", "gold_fact_pos_bill_lines", "bill_line_id", touched_dates)
 
     # ---------- Redshift (idempotent upsert) ----------

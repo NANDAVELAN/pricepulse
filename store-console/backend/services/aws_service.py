@@ -32,7 +32,7 @@ from ..models import (
 )
 from .billing import _stock_status, build_bill_event
 from .redshift_client import RedshiftDataClient
-from .sns_publisher import publish_bill_event
+from .firehose_publisher import publish_bill_event
 
 AWS_CATEGORY_COLORS = {
     "Produce": "#2e9e5b",
@@ -483,6 +483,15 @@ class AwsStoreService:
                         ) AS rn
                     FROM {sc}.gold_fact_competitor c
                     WHERE c.store_sk = :store_sk
+                ),
+                synced_price AS (
+                    SELECT
+                        product_sk,
+                        new_price,
+                        ROW_NUMBER() OVER (PARTITION BY product_sk ORDER BY effective_timestamp DESC) AS rn
+                    FROM {sc}.gold_fact_price_changes
+                    WHERE store_sk = :store_sk
+                      AND (price_change_id LIKE 'SYNC-%' OR price_change_id LIKE 'UNDO-%')
                 )
                 SELECT
                     p.product_id,
@@ -493,13 +502,14 @@ class AwsStoreService:
                     li.stock_qty,
                     li.reorder_point,
                     p.unit_cost,
-                    p.list_price,
+                    COALESCE(sp.new_price, p.list_price) AS list_price,
                     COALESCE(p.tax_rate, 0.05) AS tax_rate,
                     COALESCE(lc.competitor_price, p.list_price) AS competitor_price
                 FROM latest_inv li
                 JOIN {sc}.gold_dim_products p ON p.product_sk = li.product_sk
                 LEFT JOIN {sc}.gold_dim_suppliers sup ON sup.supplier_sk = p.supplier_sk
                 LEFT JOIN latest_comp lc ON lc.product_sk = li.product_sk AND lc.rn = 1
+                LEFT JOIN synced_price sp ON sp.product_sk = li.product_sk AND sp.rn = 1
                 WHERE li.rn = 1 AND p.is_active
                 ORDER BY p.product_name
             """
@@ -594,10 +604,10 @@ class AwsStoreService:
         )
 
     def create_bill(self, store_id: str, req: BillCheckoutRequest) -> BillCheckoutResponse:
-        if not settings.sns_topic_arn.strip():
+        if not settings.firehose_stream_name.strip():
             raise HTTPException(
                 status_code=503,
-                detail="Billing is not set up: SNS_TOPIC_ARN is empty in backend/.env.",
+                detail="Billing is not set up: FIREHOSE_STREAM_NAME is empty in backend/.env.",
             )
 
         # shortcut: POS sales never reduce gold_fact_inventory, so items can oversell; subtract gold_fact_pos_bill_lines when that matters
@@ -617,7 +627,7 @@ class AwsStoreService:
         )
 
         low_lines = [line for line in event.lines if line.inventory_effect.stock_status != "OK"]
-        publish_bill_event(event, low_stock_count=len(low_lines))
+        publish_bill_event(event)
 
         newly_low = sum(
             1

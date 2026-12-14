@@ -53,9 +53,11 @@ class Settings(BaseSettings):
     openrouter_referer: str = "http://127.0.0.1:5173"
     openrouter_app_title: str = "PricePulse Store Console"
 
-    sns_topic_arn: str = ""
+    firehose_stream_name: str = ""
     s3_bucket: str = "nandy-pricepulse-bronze"
     s3_streaming_prefix: str = "pricepulse/streaming/pos_bills/"
+
+    price_sync_queue_url: str = ""
 
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 

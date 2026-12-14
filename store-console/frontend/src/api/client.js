@@ -34,6 +34,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  getPriceSync: (storeId) => requestJson(`/api/stores/${encodeURIComponent(storeId)}/price-sync`),
+  startPriceSync: (storeId) =>
+    requestJson(`/api/stores/${encodeURIComponent(storeId)}/price-sync`, { method: "POST" }),
+  undoPriceSync: (storeId) =>
+    requestJson(`/api/stores/${encodeURIComponent(storeId)}/price-sync/undo`, { method: "POST" }),
   sendChat: (payload) =>
     requestJson("/api/chat", {
       method: "POST",

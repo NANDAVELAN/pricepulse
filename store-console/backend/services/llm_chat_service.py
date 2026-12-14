@@ -33,6 +33,7 @@ Important conventions:
 - `gold_fact_inventory` and `gold_fact_competitor` contain historical snapshots; use `ROW_NUMBER() OVER (PARTITION BY product_sk ORDER BY snapshot_date DESC, snapshot_timestamp DESC)` (or `observation_date DESC, observed_at DESC`) to get the latest state per product for a store.
 - Always anchor date filters relative to `MAX(order_date)` for the store rather than `CURRENT_DATE`.
 - `gold_fact_returns.product_sk` is NULL when the order had several products, because the source does not say which one came back. Say so when ranking returned products.
+- The current selling price in a store is the latest `gold_fact_price_changes.new_price` whose `price_change_id` starts with SYNC- or UNDO-; if there is none, it is `gold_dim_products.list_price`.
 - Always filter queries to the active store (`store_sk = ...`) unless the user explicitly asks to compare across stores."""
 
 CHAT_TOTAL_SECONDS = 60.0

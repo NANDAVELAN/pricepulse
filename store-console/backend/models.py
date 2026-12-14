@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal, Optional
 from uuid import UUID
 from pydantic import BaseModel, Field
@@ -249,6 +250,29 @@ class BillCheckoutResponse(BaseModel):
     event: PosBillCompletedEvent
     low_stock_count: int
     next_invoice_id: str
+
+
+class PriceSyncItem(BaseModel):
+    product_id: str
+    old_price: float
+    new_price: float
+    competitor_price: Optional[float] = None
+    reason: str
+
+
+class PriceSyncStatus(BaseModel):
+    """The status file in S3, written by the app during the crawl and by the price sync Lambda at the end."""
+
+    store_id: str
+    sync_id: str
+    status: Literal["RUNNING", "DONE", "FAILED"]
+    started_at: datetime
+    checked: int = 0
+    total: int = 0
+    changed: int = 0
+    undone: bool = False
+    error: Optional[str] = None
+    items: list[PriceSyncItem] = Field(default_factory=list)
 
 
 class ChatMessageInput(BaseModel):
