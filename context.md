@@ -131,6 +131,7 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 - **Each bill sent to Firehose must end with a newline.** Firehose joins bills into one file, and the Glue loader reads one bill per line.
 - **Empty Cognito settings turn the login off.** That is meant for local use; a hosted app must have both `COGNITO_USER_POOL_ID` and `COGNITO_CLIENT_ID`.
 - **Start the hosted server with `deploy/pricepulse-cost.ps1 start`.** Its address changes on every start, and CloudFront must be told the new one.
+- **Silver to Gold and the POS loader need two VPC endpoints** (`glue` and `sts`), which bill every hour. Run `deploy/pricepulse-cost.ps1 glue-on` before those jobs and `glue-off` after. The 15-minute schedule needs them all the time.
 - **A new `gold` table needs a Redshift grant** for the hosted app's role; see [docs/deployment.md](docs/deployment.md#permissions-of-the-servers-role).
 - **The POS loader depends on its job bookmark** to read only new files.
 - **The price sync Lambda needs `SYNC_TOPIC_ARN`** to send emails. If it is empty, syncs work but no email is sent.

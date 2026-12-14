@@ -170,6 +170,13 @@ To save credits, stop the server when you are not using it:
 .\deploy\pricepulse-cost.ps1 start
 ```
 
+Two of the Glue jobs (Silver to Gold, and the POS loader) need VPC endpoints that bill every hour. Create them only while you run those jobs:
+
+```powershell
+.\deploy\pricepulse-cost.ps1 glue-on
+.\deploy\pricepulse-cost.ps1 glue-off
+```
+
 [docs/deployment.md](docs/deployment.md) covers the setup, permissions, costs, starting and stopping, passwords and troubleshooting. **Sync prices** works only in the local app.
 
 ## Tests
