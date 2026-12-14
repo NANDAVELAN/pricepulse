@@ -13,7 +13,8 @@ Background for anyone, human or AI assistant, picking up this project. The [READ
 | Undo of a price sync | Working; tested live on 2026-12-15: a sync changed 44 of 50 prices, Undo restored all of them, and a second Undo was refused |
 | Price model (`ml/`) | Used by every price sync; retrained by hand |
 | 15-minute schedule for the POS loader | Exists but **disabled** on purpose: each run costs money even with no new bills |
-| Infrastructure as code | None; everything was created in the AWS Console |
+| Hosted console (EC2, CloudFront, Cognito) | Deployed on 2026-12-15; see [docs/deployment.md](docs/deployment.md). **Sync prices** is off there |
+| Infrastructure as code | None; everything was created in the AWS Console or with the AWS CLI |
 
 ## Architecture
 
@@ -56,6 +57,8 @@ Competitor price sync
 | `pricepulse-price-sync-events` | SNS topic | Emails the result of each sync: prices synced or sync failed |
 | `pricepulse-price-sync-dlq-not-empty` | CloudWatch alarm | Fires when a message reaches the dead-letter queue |
 | `pricepulse-pipeline-alerts` | SNS topic | Emails the owner about failures |
+
+The hosted console has its own resources, listed in [docs/deployment.md](docs/deployment.md#resources).
 
 Not listed: Redshift Serverless, which Glue reaches through a JDBC connection, and the batch pipeline's two Glue jobs and its state machine. Account IDs and full ARNs are kept in the owner's local notes.
 
@@ -106,6 +109,9 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 ## Decisions and why
 
 - **The crawl runs in the app, not in Lambda.** spencers.in answers 403 to requests from AWS. Any 403 or 429 stops the sync and changes nothing.
+- **The hosted console never crawls.** `PRICE_SYNC_QUEUE_URL` is empty on the server, so the button stops before the crawl.
+- **Cognito users get no AWS access.** They can only call the app, and the server's role reads Redshift. A stolen login cannot reach the data directly.
+- **The login check covers the whole app, not single routes** (`dependencies` in `main.py`), so a new route is protected by default. Only `/api/health` is open.
 - **A queue sits between the app and the Lambda.** The message is kept until the Lambda finishes, so a short failure is retried without crawling again.
 - **Undo adds reverse rows** instead of deleting, so the price history stays complete.
 - **The product names are real; the costs, stock, customers and sales are simulated.**
@@ -123,6 +129,9 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 - **Two things are called `.env`:** the Python virtual environment at the project root, and the settings file in `store-console/backend/`.
 - **A Glue job needs the Redshift connection attached** under Job details → Connections. Naming it in the script is not enough; without it the job fails with "The connection attempt failed".
 - **Each bill sent to Firehose must end with a newline.** Firehose joins bills into one file, and the Glue loader reads one bill per line.
+- **Empty Cognito settings turn the login off.** That is meant for local use; a hosted app must have both `COGNITO_USER_POOL_ID` and `COGNITO_CLIENT_ID`.
+- **Start the hosted server with `deploy/pricepulse-cost.ps1 start`.** Its address changes on every start, and CloudFront must be told the new one.
+- **A new `gold` table needs a Redshift grant** for the hosted app's role; see [docs/deployment.md](docs/deployment.md#permissions-of-the-servers-role).
 - **The POS loader depends on its job bookmark** to read only new files.
 - **The price sync Lambda needs `SYNC_TOPIC_ARN`** to send emails. If it is empty, syncs work but no email is sent.
 - **`MAX_TRIES` in the Lambda must match Maximum receives on the queue** (both 3). Otherwise a sync is marked FAILED while SQS is still retrying, or only by the app's 25-minute limit.

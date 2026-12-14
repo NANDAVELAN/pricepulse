@@ -2,10 +2,11 @@ import logging
 from typing import Optional
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from .auth import require_login
 from .config import settings
 from .models import (
     BillCheckoutRequest,
@@ -29,6 +30,7 @@ app = FastAPI(
     title="PricePulse Store Console API",
     version="2.0.0",
     description="Retail store console & POS billing backend supporting mock and AWS Redshift modes.",
+    dependencies=[Depends(require_login)],
 )
 
 app.add_middleware(
@@ -78,6 +80,7 @@ def health():
         "redshift_workgroup": settings.redshift_workgroup,
         "redshift_database": settings.redshift_database,
         "redshift_schema": settings.redshift_schema,
+        "cognito_client_id": settings.cognito_client_id,
     }
 
 

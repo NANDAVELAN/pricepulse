@@ -59,6 +59,10 @@ class Settings(BaseSettings):
 
     price_sync_queue_url: str = ""
 
+    # Cognito login. Leave both empty to run without a login (local use only)
+    cognito_user_pool_id: str = ""
+    cognito_client_id: str = ""
+
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     @property

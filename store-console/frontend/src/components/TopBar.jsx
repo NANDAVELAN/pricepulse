@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { getToken, signOut } from "../api/auth";
 
 const VIEW_LABELS = {
   overview: "Overview",
@@ -116,6 +117,11 @@ export default function TopBar({
       <div className="tright">
         <span className="pill">{sourceLabel || "Sample data"}</span>
         <span className="clock">{clock}</span>
+        {getToken() && (
+          <button type="button" className="btn" onClick={signOut}>
+            Sign out
+          </button>
+        )}
       </div>
     </header>
   );

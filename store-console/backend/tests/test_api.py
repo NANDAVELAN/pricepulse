@@ -11,8 +11,10 @@ from pathlib import Path
 
 import boto3
 import httpx
+import jwt
 import pytest
 from botocore.exceptions import ClientError, NoCredentialsError
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 # Allow running pytest from repo root or store-console
@@ -20,7 +22,7 @@ STORE_CONSOLE_DIR = Path(__file__).resolve().parents[2]
 if str(STORE_CONSOLE_DIR) not in sys.path:
     sys.path.insert(0, str(STORE_CONSOLE_DIR))
 
-from backend import main  # noqa: E402
+from backend import auth, main  # noqa: E402
 from backend.config import settings  # noqa: E402
 from backend.main import app, mock_service  # noqa: E402
 from backend.services import llm_chat_service, price_crawler  # noqa: E402
@@ -33,6 +35,7 @@ REAL_CRAWL = price_crawler.crawl
 
 def setup_function():
     settings.data_mode = "mock"
+    settings.cognito_user_pool_id = settings.cognito_client_id = ""
     mock_service.reset()
 
 
@@ -663,3 +666,37 @@ def test_a_failed_email_does_not_fail_the_sync(world):
     world.email_error = RuntimeError("SNS is down")
     assert world.run(SYNC_MESSAGE) == {"changed": 1, "found": 1}
     assert world.status()["status"] == "DONE"
+
+
+def test_login_is_required_on_every_route_but_health(monkeypatch):
+    monkeypatch.setattr(settings, "cognito_user_pool_id", "us-east-1_test")
+    monkeypatch.setattr(settings, "cognito_client_id", "our-app")
+    issuer = f"https://cognito-idp.{settings.aws_region}.amazonaws.com/us-east-1_test"
+    ours, stranger = (rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(2))
+
+    class Keys:
+        def get_signing_key_from_jwt(self, token):
+            jwt.get_unverified_header(token)  # fails on text that is not a token, like the real client
+            return jwt.PyJWK.from_json(jwt.algorithms.RSAAlgorithm.to_jwk(ours.public_key()), algorithm="RS256")
+
+    monkeypatch.setattr(auth, "_keys", lambda issuer: Keys())
+
+    def status(key=ours, **changes):
+        claims = {"iss": issuer, "client_id": "our-app", "token_use": "access", "exp": datetime.now(timezone.utc).timestamp() + 60}
+        token = jwt.encode({**claims, **changes}, key, algorithm="RS256")
+        return client.get("/api/stores", headers={"Authorization": f"Bearer {token}"}).status_code
+
+    assert status() == 200
+    assert status(key=stranger) == 401
+    assert status(exp=1) == 401
+    assert status(iss="https://example.com") == 401
+    assert status(client_id="another-app") == 401
+    assert status(token_use="id") == 401
+    for header in ({}, {"Authorization": "Bearer"}, {"Authorization": "Bearer junk"}, {"Authorization": "Basic abc"}):
+        assert client.get("/api/stores", headers=header).status_code == 401
+
+    for route in app.routes:
+        if route.path.startswith("/api/") and route.path != "/api/health":
+            for method in route.methods:
+                assert client.request(method, route.path.replace("{store_id}", "S001")).status_code == 401, route.path
+    assert client.get("/api/health").json()["cognito_client_id"] == "our-app"
