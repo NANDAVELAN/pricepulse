@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>PricePulse POS streaming: the Kinesis + Firehose route</title>
+<title>PricePulse POS streaming: the Firehose route</title>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -32,382 +32,140 @@ pre code{background:none;padding:0;font-size:.78rem;line-height:1.5}
 ol{margin:.5rem 0 .5rem 1.4rem} li{margin:.3rem 0}
 .src{font-size:.8rem;color:var(--muted)} .src a{color:#2e5aa8}
 </style></head><body><div class="frame">
-<p class="eyebrow">PricePulse · Phase 3 · learning comparison</p>
-<h1>The same POS streaming, built with Kinesis and Firehose</h1>
-<p class="lede">You built checkout streaming as SNS → SQS → Lambda → Bronze, then a scheduled Glue micro-batch into Silver, Gold and Redshift. This page shows what the capture half looks like on Kinesis Data Streams and Firehose, step by step. The load half does not change. Nothing here has been created in your AWS account; it is a guide to follow if you want to try it.</p>
+<p class="eyebrow">PricePulse · POS bills · updated 15 Dec 2026</p>
+<h1>From the Bill button to Redshift and Gold, without a nightly job</h1>
+<p class="lede">Each new bill file starts its own load. Firehose saves bills in Bronze S3, S3 tells a queue, and the queue starts a Lambda that writes Redshift and then the Gold copy for the lakehouse. Streaming bills have no Silver copy.</p>
 
-<p class="cap">Diagram 1 · What you built</p>
-<div class="diagram-scroll"><svg viewBox="0 64 1000 396" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="current-route-title current-route-desc">
-<title id="current-route-title">Current route: SNS, SQS and Lambda</title>
-<desc id="current-route-desc">The Store Console publishes each bill to SNS, which fans out to an SQS queue; a Lambda writes one JSON file per bill to Bronze S3, and a scheduled Step Functions run starts a Glue micro-batch that loads Silver, Gold and Redshift.</desc>
-<defs>
-  <pattern id="current-route-dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/></pattern>
-  <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
-  <marker id="arrow-start" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto-start-reverse"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
-</defs>
-<rect x="0" y="0" width="1000" height="460" fill="#f5f5f5"/>
-<rect x="0" y="0" width="1000" height="460" fill="url(#current-route-dots)" opacity="0.55"/>
+<p class="cap">The route</p>
+<div class="diagram-scroll"><svg viewBox="0 64 1000 396" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="route-title route-desc">
+<title id="route-title">POS bill route: Firehose, S3 event, SQS, Lambda, Redshift and Gold S3</title>
+<desc id="route-desc">The Store Console sends each bill to Firehose, which saves files in Bronze S3. Each new file sends an S3 event to an SQS queue, which starts the loader Lambda. The Lambda writes Redshift, and then Gold S3. Messages that fail 3 times go to a dead-letter queue, whose alarm sends an email.</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker></defs>
+<rect x="0" y="64" width="1000" height="396" fill="#f5f5f5"/>
 <path d="M 176,128 H 232" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
 <path d="M 368,128 H 424" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
 <path d="M 560,128 H 616" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
 <path d="M 752,128 H 808" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<path d="M 492,160 V 200" fill="none" stroke="#4f5d75" stroke-dasharray="4,3" stroke-width="1" marker-end="url(#arrow)"/>
-<path d="M 876,160 V 264 Q 876,272 868,272 H 692 Q 684,272 684,280 V 304" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<path d="M 560,336 H 616" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<path d="M 752,336 H 808" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<rect x="180.0" y="108" width="48" height="12" rx="2" fill="#f5f5f5"/>
-<text x="204" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PUBLISH</text>
-<rect x="372.0" y="108" width="48" height="12" rx="2" fill="#f5f5f5"/>
-<text x="396" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">FAN-OUT</text>
-<rect x="572.0" y="108" width="32" height="12" rx="2" fill="#f5f5f5"/>
-<text x="588" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">POLL</text>
-<rect x="761.0" y="108" width="38" height="12" rx="2" fill="#f5f5f5"/>
-<text x="780" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WRITE</text>
-<rect x="500.0" y="174" width="48" height="12" rx="2" fill="#f5f5f5"/>
-<text x="524.0" y="183" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">5 FAILS</text>
-<rect x="754.0" y="252" width="60" height="12" rx="2" fill="#f5f5f5"/>
-<text x="784" y="261" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">NEW FILES</text>
-<rect x="575.0" y="316" width="26" height="12" rx="2" fill="#f5f5f5"/>
-<text x="588" y="325" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RUN</text>
-<rect x="758.5" y="316" width="43" height="12" rx="2" fill="#f5f5f5"/>
-<text x="780" y="325" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">UPSERT</text>
+<text x="204" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PUT</text>
+<text x="396" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">FILE</text>
+<text x="588" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EVENT</text>
+<text x="780" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">START</text>
+<path d="M 684,160 V 200" fill="none" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+<text x="692" y="184" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.08em">3 FAILS</text>
+<path d="M 616,232 H 560" fill="none" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+<text x="588" y="221" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">ALARM</text>
+<path d="M 876,160 V 304" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+<text x="884" y="236" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.08em">1 REPLACE</text>
+<path d="M 808,336 H 752" fill="none" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+<text x="780" y="325" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">2 COPY</text>
 <rect x="40" y="96" width="136" height="64" rx="6" fill="#f5f5f5"/>
 <rect x="40" y="96" width="136" height="64" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
-<rect x="48" y="104" width="25" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>
+<rect x="48" y="104" width="25" height="12" rx="2" fill="none" stroke="#5a6580" stroke-width="0.8"/>
 <text x="60.5" y="113" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">APP</text>
-<text x="108.0" y="136.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Store Console</text>
-<text x="108.0" y="152.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">sns.publish()</text>
+<text x="108" y="136" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Store Console</text>
+<text x="108" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Bill button</text>
 <rect x="232" y="96" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="232" y="96" width="136" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
-<rect x="240" y="104" width="25" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
-<text x="252.5" y="113" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SNS</text>
-<text x="300.0" y="136.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SNS topic</text>
-<text x="300.0" y="152.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">pos-bills</text>
+<rect x="232" y="96" width="136" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+<rect x="240" y="104" width="20" height="12" rx="2" fill="none" stroke="#4f5d75" stroke-width="0.8"/>
+<text x="250.0" y="113" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">FH</text>
+<text x="300" y="136" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Firehose</text>
+<text x="300" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">pos-bills-stream</text>
 <rect x="424" y="96" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="424" y="96" width="136" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
-<rect x="432" y="104" width="25" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
-<text x="444.5" y="113" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SQS</text>
-<text x="492.0" y="136.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SQS queue</text>
-<text x="492.0" y="152.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">pos-bills-q</text>
-<rect x="424" y="200" width="136" height="56" rx="6" fill="#f5f5f5"/>
-<rect x="424" y="200" width="136" height="56" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
-<rect x="432" y="208" width="25" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
-<text x="444.5" y="217" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DLQ</text>
-<text x="492.0" y="234.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Dead-letter queue</text>
-<text x="492.0" y="250.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">pos-bills-dlq</text>
+<rect x="424" y="96" width="136" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+<rect x="432" y="104" width="20" height="12" rx="2" fill="none" stroke="#4f5d75" stroke-width="0.8"/>
+<text x="442.0" y="113" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">S3</text>
+<text x="492" y="136" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Bronze</text>
+<text x="492" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">&#8230;/pos_bills/*.json</text>
 <rect x="616" y="96" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="616" y="96" width="136" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-<rect x="624" y="104" width="15" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
-<text x="631.5" y="113" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">λ</text>
-<text x="684.0" y="136.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Lambda writer</text>
-<text x="684.0" y="152.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">1 file per bill</text>
+<rect x="616" y="96" width="136" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+<rect x="624" y="104" width="25" height="12" rx="2" fill="none" stroke="#bf4520" stroke-width="0.8"/>
+<text x="636.5" y="113" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SQS</text>
+<text x="684" y="136" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Load queue</text>
+<text x="684" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">pos-load-q</text>
 <rect x="808" y="96" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="808" y="96" width="136" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
-<rect x="816" y="104" width="20" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
-<text x="826.0" y="113" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">S3</text>
-<text x="876.0" y="136.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Bronze</text>
-<text x="876.0" y="152.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">…/pos_bills/*.json</text>
-<rect x="424" y="304" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="424" y="304" width="136" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-<rect x="432" y="312" width="25" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
-<text x="444.5" y="321" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SFN</text>
-<text x="492.0" y="344.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Step Functions</text>
-<text x="492.0" y="360.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">every 15 min</text>
-<rect x="616" y="304" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="616" y="304" width="136" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-<rect x="624" y="312" width="30" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
-<text x="639.0" y="321" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">GLUE</text>
-<text x="684.0" y="344.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Glue micro-batch</text>
-<text x="684.0" y="360.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">bookmarks on</text>
+<rect x="808" y="96" width="136" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+<rect x="816" y="104" width="15" height="12" rx="2" fill="none" stroke="#bf4520" stroke-width="0.8"/>
+<text x="823.5" y="113" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">λ</text>
+<text x="876" y="136" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Loader Lambda</text>
+<text x="876" y="152" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">pos-loader</text>
+<rect x="616" y="200" width="136" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="616" y="200" width="136" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+<rect x="624" y="208" width="25" height="12" rx="2" fill="none" stroke="#bf4520" stroke-width="0.8"/>
+<text x="636.5" y="217" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DLQ</text>
+<text x="684" y="240" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Failed bills</text>
+<text x="684" y="256" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">pos-load-dlq</text>
+<rect x="424" y="200" width="136" height="64" rx="6" fill="#f5f5f5"/>
+<rect x="424" y="200" width="136" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+<rect x="432" y="208" width="25" height="12" rx="2" fill="none" stroke="#4f5d75" stroke-width="0.8"/>
+<text x="444.5" y="217" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SNS</text>
+<text x="492" y="240" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Email to you</text>
+<text x="492" y="256" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">pipeline-alerts</text>
 <rect x="808" y="304" width="136" height="64" rx="6" fill="#f5f5f5"/>
 <rect x="808" y="304" width="136" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
-<rect x="816" y="312" width="25" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+<rect x="816" y="312" width="25" height="12" rx="2" fill="none" stroke="#4f5d75" stroke-width="0.8"/>
 <text x="828.5" y="321" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DWH</text>
-<text x="876.0" y="344.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Silver · Gold</text>
-<text x="876.0" y="360.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">S3 + Redshift</text>
-<line x1="40" y1="400" x2="960" y2="400" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
-<text x="40" y="416" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
-<rect x="40" y="432" width="14" height="10" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
-<text x="60" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Swapped in the Kinesis route</text>
-<rect x="228" y="432" width="14" height="10" rx="2" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-<text x="248" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Compute</text>
-<rect x="311" y="432" width="14" height="10" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
-<text x="331" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Storage / queue</text>
-<rect x="434" y="432" width="14" height="10" rx="2" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
-<text x="454" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Your app</text>
-<line x1="522" y1="438" x2="550" y2="438" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
-<text x="558" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Failure / optional path</text>
-</svg></div>
-<p class="cap">Diagram 2 · The Kinesis + Firehose route</p>
-<div class="diagram-scroll"><svg viewBox="0 64 1000 396" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="kinesis-route-title kinesis-route-desc">
-<title id="kinesis-route-title">Kinesis route: Data Streams and Firehose</title>
-<desc id="kinesis-route-desc">The Store Console puts each bill on a Kinesis data stream keyed by store; Firehose reads the stream, optionally calls a transform Lambda, and writes buffered batch files to Bronze S3, while a second Lambda can read the same stream for low-stock alerts; the Glue micro-batch load is unchanged.</desc>
-<defs>
-  <pattern id="kinesis-route-dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/></pattern>
-  <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
-  <marker id="arrow-start" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto-start-reverse"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
-</defs>
-<rect x="0" y="0" width="1000" height="460" fill="#f5f5f5"/>
-<rect x="0" y="0" width="1000" height="460" fill="url(#kinesis-route-dots)" opacity="0.55"/>
-<path d="M 176,128 H 256" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<path d="M 392,128 H 532" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<path d="M 668,128 H 808" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<path d="M 324,160 V 200" fill="none" stroke="#4f5d75" stroke-dasharray="4,3" stroke-width="1" marker-end="url(#arrow)"/>
-<path d="M 600,160 V 200" fill="none" stroke="#4f5d75" stroke-dasharray="4,3" stroke-width="1" marker-start="url(#arrow-start)" marker-end="url(#arrow)"/>
-<path d="M 876,160 V 264 Q 876,272 868,272 H 692 Q 684,272 684,280 V 304" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<path d="M 560,336 H 616" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<path d="M 752,336 H 808" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-<rect x="183.5" y="108" width="65" height="12" rx="2" fill="#f5f5f5"/>
-<text x="216" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PUT_RECORD</text>
-<rect x="429.5" y="108" width="65" height="12" rx="2" fill="#f5f5f5"/>
-<text x="462" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">READ SHARD</text>
-<rect x="708.0" y="108" width="60" height="12" rx="2" fill="#f5f5f5"/>
-<text x="738" y="117" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BATCH 60S</text>
-<rect x="332.0" y="174" width="65" height="12" rx="2" fill="#f5f5f5"/>
-<text x="364.5" y="183" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">2ND READER</text>
-<rect x="608.0" y="174" width="54" height="12" rx="2" fill="#f5f5f5"/>
-<text x="635.0" y="183" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">OPTIONAL</text>
-<rect x="754.0" y="252" width="60" height="12" rx="2" fill="#f5f5f5"/>
-<text x="784" y="261" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">NEW FILES</text>
-<rect x="575.0" y="316" width="26" height="12" rx="2" fill="#f5f5f5"/>
-<text x="588" y="325" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RUN</text>
-<rect x="758.5" y="316" width="43" height="12" rx="2" fill="#f5f5f5"/>
-<text x="780" y="325" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">UPSERT</text>
-<rect x="40" y="96" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="40" y="96" width="136" height="64" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
-<rect x="48" y="104" width="25" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>
-<text x="60.5" y="113" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">APP</text>
-<text x="108.0" y="136.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Store Console</text>
-<text x="108.0" y="152.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">kinesis.put_record()</text>
-<rect x="256" y="96" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="256" y="96" width="136" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
-<rect x="264" y="104" width="25" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
-<text x="276.5" y="113" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">KDS</text>
-<text x="324.0" y="136.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Kinesis stream</text>
-<text x="324.0" y="152.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">1 shard · 24h replay</text>
-<rect x="256" y="200" width="136" height="56" rx="6" fill="#f5f5f5"/>
-<rect x="256" y="200" width="136" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" stroke-dasharray="4,3"/>
-<rect x="264" y="208" width="15" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
-<text x="271.5" y="217" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">λ</text>
-<text x="324.0" y="234.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Low-stock Lambda</text>
-<text x="324.0" y="250.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">→ SNS alert email</text>
-<rect x="532" y="96" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="532" y="96" width="136" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
-<rect x="540" y="104" width="20" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
-<text x="550.0" y="113" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">FH</text>
-<text x="600.0" y="136.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Firehose</text>
-<text x="600.0" y="152.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">buffer · gzip · prefix</text>
-<rect x="532" y="200" width="136" height="56" rx="6" fill="#f5f5f5"/>
-<rect x="532" y="200" width="136" height="56" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1" stroke-dasharray="4,3"/>
-<rect x="540" y="208" width="15" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
-<text x="547.5" y="217" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">λ</text>
-<text x="600.0" y="234.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Transform Lambda</text>
-<text x="600.0" y="250.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">validate · enrich</text>
-<rect x="808" y="96" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="808" y="96" width="136" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
-<rect x="816" y="104" width="20" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
-<text x="826.0" y="113" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">S3</text>
-<text x="876.0" y="136.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Bronze</text>
-<text x="876.0" y="152.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">files of many bills</text>
-<rect x="424" y="304" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="424" y="304" width="136" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-<rect x="432" y="312" width="25" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
-<text x="444.5" y="321" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SFN</text>
-<text x="492.0" y="344.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Step Functions</text>
-<text x="492.0" y="360.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">every 15 min</text>
+<text x="876" y="344" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Redshift</text>
+<text x="876" y="360" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">2 POS fact tables</text>
 <rect x="616" y="304" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="616" y="304" width="136" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-<rect x="624" y="312" width="30" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
-<text x="639.0" y="321" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">GLUE</text>
-<text x="684.0" y="344.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Glue micro-batch</text>
-<text x="684.0" y="360.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">bookmarks on</text>
-<rect x="808" y="304" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="808" y="304" width="136" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
-<rect x="816" y="312" width="25" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
-<text x="828.5" y="321" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DWH</text>
-<text x="876.0" y="344.0" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Silver · Gold</text>
-<text x="876.0" y="360.0" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">S3 + Redshift</text>
+<rect x="616" y="304" width="136" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1" stroke-dasharray="4,3"/>
+<rect x="624" y="312" width="20" height="12" rx="2" fill="none" stroke="#bf4520" stroke-width="0.8"/>
+<text x="634.0" y="321" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">S3</text>
+<text x="684" y="344" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Gold</text>
+<text x="684" y="360" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Parquet per day</text>
 <line x1="40" y1="400" x2="960" y2="400" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
-<text x="40" y="416" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
-<rect x="40" y="432" width="14" height="10" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
-<text x="60" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">New in this route</text>
-<rect x="173" y="432" width="14" height="10" rx="2" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-<text x="193" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Compute</text>
-<rect x="256" y="432" width="14" height="10" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
-<text x="276" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Storage</text>
-<rect x="339" y="432" width="14" height="10" rx="2" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
-<text x="359" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Your app</text>
-<line x1="427" y1="438" x2="455" y2="438" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
-<text x="463" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Optional consumer / transform</text>
+<text x="40" y="416" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.08em">LEGEND</text>
+<rect x="40" y="432" width="14" height="10" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/><text x="60" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">New in this route</text>
+<rect x="170" y="432" width="14" height="10" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75"/><text x="190" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Already there</text>
+<rect x="280" y="432" width="14" height="10" rx="2" fill="rgba(79,93,117,0.10)" stroke="#5a6580"/><text x="300" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Your app</text>
+<text x="370" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Dashed arrow: failure path, or a step still to be built</text>
 </svg></div>
 
-<h2>What maps to what</h2>
-<table><tr><th>Today</th><th>Kinesis route</th></tr><tr><td>SNS topic <code>pricepulse-pos-bills</code></td><td>Kinesis stream <code>pricepulse-pos-bills-stream</code></td></tr><tr><td>SQS queue + DLQ</td><td>The stream itself is the buffer; the Firehose error prefix and the Lambda on-failure queue play the DLQ's role</td></tr><tr><td>Lambda writer (one JSON file per bill)</td><td>Firehose (batched files, no code) + optional transform Lambda</td></tr><tr><td>SNS email subscription with filter policy</td><td>Low-stock Lambda reading the stream, publishing to SNS</td></tr><tr><td><code>sns.publish</code> + message attributes</td><td><code>kinesis.put_record</code>, partition key = <code>store_id</code>, attributes inside the JSON</td></tr><tr><td>Step Functions + Glue micro-batch + Redshift</td><td>Unchanged, only the S3 path and file format change</td></tr></table>
+<h2>What is ready</h2>
+<table><tr><th>Part</th><th>Status on 15 Dec 2026</th></tr>
+<tr><td>Bill button → Firehose → Bronze S3</td><td>Working in AWS</td></tr>
+<tr><td>Loader Lambda, Redshift part</td><td>Code written and tested on the PC with a fake AWS. Not deployed yet</td></tr>
+<tr><td>Loader Lambda, Gold S3 part</td><td>Not written. The suggested method is Redshift <code>UNLOAD</code>; still to be decided</td></tr>
+<tr><td>Queues, role, S3 notification, alarm</td><td>Not created yet</td></tr>
+<tr><td>Glue job <code>pricepulse-pos-stream-to-redshift</code></td><td>The loader in use until the new route passes its test</td></tr></table>
 
-<h2>Build it, step by step</h2>
-<p>About 2 hours. Region <b>us-east-1</b>. Build it next to the SNS route with new names, so you can compare both and then tear this one down.</p>
-<section class="step"><div class="step-head"><span class="num">01</span><h3>Create the Kinesis data stream</h3><span class="time">5 min</span></div>
-<p><b>Kinesis → Data streams → Create data stream.</b> This replaces <i>both</i> the SNS topic and the SQS queue: it is the durable buffer and the thing many readers can subscribe to.</p>
-<table><tr><th>Setting</th><th>Value</th><th>Why</th></tr>
-<tr><td>Name</td><td><code>pricepulse-pos-bills-stream</code></td><td>Separate from the SNS route so both can run side by side while you learn</td></tr>
-<tr><td>Capacity mode</td><td><b>Provisioned, 1 shard</b></td><td>One shard takes 1 MB/s or 1,000 records/s of writes. 25 stores sending a bill every few seconds is far below that. Provisioned costs about $0.015/hour; on-demand is $0.04/hour plus per-GB, so it costs more at your volume</td></tr>
-<tr><td>Retention</td><td>24 hours (default)</td><td>How long records stay readable for <b>replay</b>. You can raise it up to 365 days, at extra cost</td></tr>
-<tr><td>Encryption</td><td>Enable, key <code>aws/kinesis</code></td><td>Server-side encryption at rest, no key to manage</td></tr></table>
-<p class="note">The meter starts as soon as the stream exists, even with no data. That is the biggest difference from SNS/SQS, which cost nothing when idle. Delete it when you finish (step 10).</p></section><section class="step"><div class="step-head"><span class="num">02</span><h3>Send bills from the Store Console (the producer)</h3><span class="time">15 min</span></div>
-<p>In <code>config.py</code> add <code>kinesis_stream_name: str = "pricepulse-pos-bills-stream"</code>, and in <code>main.py → create_bill</code> call this instead of <code>sns.publish</code>:</p>
-<pre><code># backend/services/kinesis_publisher.py
-import json
-import boto3
-from backend.config import settings
+<h2>How one bill travels</h2>
+<section class="step"><div class="step-head"><span class="num">01</span><h3>The app sends the bill to Firehose</h3></div>
+<p>Pressing <b>Bill</b> sends one JSON event to <code>pricepulse-pos-bills-stream</code>. The browser gives every cart one <code>event_id</code>, and a retry uses the same one. Each event ends with a newline, so a file holds one bill per line.</p></section>
+<section class="step"><div class="step-head"><span class="num">02</span><h3>Firehose saves a file in Bronze</h3></div>
+<p>Files land in <code>nandy-pricepulse-bronze/pricepulse/streaming/pos_bills/ingest_date=YYYY-MM-DD/</code>. Firehose collects bills for a short time first, so this is the main wait in the route.</p></section>
+<section class="step"><div class="step-head"><span class="num">03</span><h3>S3 tells the queue</h3></div>
+<p>S3 sends a message to <code>pricepulse-pos-load-q</code> for each new <code>.json</code> file in that folder. The queue keeps the message until the load succeeds.</p></section>
+<section class="step"><div class="step-head"><span class="num">04</span><h3>The Lambda checks the bills</h3></div>
+<p>The queue starts <code>pricepulse-pos-loader</code> with up to 10 messages. It checks every ID, number and date. It also looks up each store and product in Redshift, and an unknown one is an error, so no bill goes missing quietly.</p></section>
+<section class="step"><div class="step-head"><span class="num">05</span><h3>Redshift is updated in one transaction</h3></div>
+<p>The Lambda deletes any earlier copy of the same <code>event_id</code>, then inserts the bill and its lines into <code>gold_fact_pos_bills</code> and <code>gold_fact_pos_bill_lines</code>. All of it happens, or none of it. The same bill sent twice still counts once.</p></section>
+<section class="step"><div class="step-head"><span class="num">06</span><h3>Gold S3 gets the same data (planned)</h3></div>
+<p>For each day that changed, the Gold files of that day are written again from Redshift as Parquet, under <code>bill_date=YYYY-MM-DD/</code>. Copying from Redshift keeps both places equal. With <code>UNLOAD</code>, Redshift writes the files itself and the Lambda needs no extra libraries.</p></section>
 
-kinesis = boto3.client(&quot;kinesis&quot;, region_name=settings.aws_region)
+<h2>When something goes wrong</h2>
+<table><tr><th>Case</th><th>What happens</th></tr>
+<tr><td>A bill in a file is broken, or has an unknown store or product</td><td>Only that file's message fails. The other files load</td></tr>
+<tr><td>Redshift cannot be reached</td><td>Nothing is written, and SQS tries again</td></tr>
+<tr><td>A message fails 3 times</td><td>It moves to <code>pricepulse-pos-load-dlq</code>, and an alarm emails you</td></tr>
+<tr><td>The same file or bill arrives twice</td><td>The old copy is replaced, so nothing is counted twice</td></tr>
+<tr><td>An older copy of a bill is retried after a newer one has loaded</td><td>The older copy replaces the newer one. This is a known limit, and rare</td></tr></table>
 
-def publish_bill(event, low_stock_count: int) -&gt; str:
-    # Kinesis has no &quot;message attributes&quot; like SNS: anything a consumer
-    # needs to filter on must go INSIDE the payload.
-    payload = event.model_dump(mode=&quot;json&quot;) | {&quot;low_stock_count&quot;: low_stock_count}
-    resp = kinesis.put_record(
-        StreamName=settings.kinesis_stream_name,          # pricepulse-pos-bills-stream
-        Data=(json.dumps(payload) + &quot;\n&quot;).encode(),       # newline = one JSON object per line in S3
-        PartitionKey=event.store_id,                      # same store -&gt; same shard -&gt; in order
-    )
-    return resp[&quot;SequenceNumber&quot;]                         # Kinesis&#x27;s position for this record</code></pre>
-<table><tr><th>Choice</th><th>Why</th></tr>
-<tr><td><code>PartitionKey = store_id</code></td><td>Kinesis hashes the key to pick a shard. All bills of one store land in the same shard, in the order they were sent. With more shards later, stores spread across them</td></tr>
-<tr><td><code>low_stock_count</code> inside the JSON</td><td>SNS filtered on message attributes. Kinesis has none, so filters must read the body</td></tr>
-<tr><td>Trailing <code>\n</code></td><td>Firehose glues records together back to back. A newline makes each S3 file valid JSON Lines that Glue and Athena can read</td></tr>
-<tr><td><code>event_id</code> still the idempotency key</td><td>Kinesis is also at-least-once: a retried <code>put_record</code> can store a bill twice. Your Glue dedupe on <code>event_id</code> keeps working unchanged</td></tr></table>
-<p><b>IAM</b> for the backend identity: <code>kinesis:PutRecord</code> and <code>kinesis:PutRecords</code> on the stream ARN only. <b>Test before wiring the app</b>, from CloudShell:</p>
-<pre><code># 1. put one test bill (CloudShell, us-east-1)
-aws kinesis put-record --stream-name pricepulse-pos-bills-stream \
-  --partition-key S001 --cli-binary-format raw-in-base64-out \
-  --data &#x27;{&quot;event_type&quot;:&quot;POS_BILL_COMPLETED&quot;,&quot;event_id&quot;:&quot;test-001&quot;,&quot;store_id&quot;:&quot;S001&quot;,&quot;total_amt&quot;:105.0}&#x27;
+<h2>What changes from the old loader</h2>
+<table class="diff"><tr><th></th><th>Old: Glue job</th><th>New: Lambda</th></tr>
+<tr><td><b>Starts</b></td><td>By hand. A 15-minute schedule exists but is off, because every run costs money</td><td>By itself, for each new file</td></tr>
+<tr><td><b>Writes</b></td><td>Silver S3, Gold S3 and Redshift</td><td>Redshift and Gold S3. No Silver</td></tr>
+<tr><td><b>Needs</b></td><td>Two VPC endpoints that bill every hour</td><td>No VPC endpoints</td></tr>
+<tr><td><b>Costs</b></td><td>A Glue run each time</td><td>Queue and Lambda close to $0. Each load wakes Redshift, about $0.05</td></tr></table>
+<p class="note"><b>Do not run both.</b> Once the Lambda writes Gold, the POS Glue job must stay off. It rebuilds a day's Gold files from Silver, and Silver will not have the new bills, so they would disappear from Gold S3.</p>
 
-# 2. read it back from the start of the shard (this is &quot;replay&quot;)
-SHARD=$(aws kinesis list-shards --stream-name pricepulse-pos-bills-stream --query &#x27;Shards[0].ShardId&#x27; --output text)
-IT=$(aws kinesis get-shard-iterator --stream-name pricepulse-pos-bills-stream \
-  --shard-id $SHARD --shard-iterator-type TRIM_HORIZON --query ShardIterator --output text)
-aws kinesis get-records --shard-iterator $IT     # Data comes back base64-encoded</code></pre></section><section class="step"><div class="step-head"><span class="num">03</span><h3>Create the Firehose stream to Bronze S3</h3><span class="time">15 min</span></div>
-<p><b>Amazon Data Firehose → Create Firehose stream.</b> Firehose replaces your <i>Lambda writer</i>: it reads the stream, batches records, compresses them and writes files. No code.</p>
-<table><tr><th>Setting</th><th>Value</th><th>Why</th></tr>
-<tr><td>Source → Destination</td><td>Amazon Kinesis Data Streams → Amazon S3</td><td>Firehose becomes one <i>consumer</i> of the stream</td></tr>
-<tr><td>Name</td><td><code>pricepulse-pos-bills-to-bronze</code></td><td></td></tr>
-<tr><td>Source stream</td><td><code>pricepulse-pos-bills-stream</code></td><td></td></tr>
-<tr><td>Transform records</td><td>Off for now (step 4)</td><td>Get the plain path working first</td></tr>
-<tr><td>Convert record format</td><td>Off for now (step 5)</td><td>Same reason</td></tr>
-<tr><td>S3 bucket</td><td><code>nandy-pricepulse-bronze</code></td><td>Same Bronze bucket as everything else</td></tr>
-<tr><td>New line delimiter</td><td><b>Disabled</b></td><td>The producer (and the transform Lambda) already end each record with <code>\n</code>. Turning this on too gives blank lines. If you ever produce records without the newline, enable it instead</td></tr>
-<tr><td>Prefixes</td><td>see below</td><td>Hive-style folders, so Glue and Athena see partitions</td></tr>
-<tr><td>Buffer hints</td><td><b>5 MiB / 60 seconds</b></td><td>Firehose writes a file when <i>either</i> limit is hit. At your volume the 60 s timer always wins: one file per minute holding all bills from that minute (the default is 300 s). Below 60 s Firehose uses multipart uploads, which costs more S3 requests</td></tr>
-<tr><td>Compression</td><td>GZIP</td><td>Smaller files; Glue reads <code>.gz</code> JSON transparently</td></tr>
-<tr><td>Service role</td><td>Create new</td><td>Firehose makes a role with read on the stream and write on the bucket</td></tr></table>
-<pre><code>S3 bucket prefix:
-  pricepulse/streaming/pos_bills_kds/ingest_date=!{timestamp:yyyy-MM-dd}/hour=!{timestamp:HH}/
-
-S3 bucket error output prefix:
-  pricepulse/streaming/pos_bills_kds_errors/!{firehose:error-output-type}/ingest_date=!{timestamp:yyyy-MM-dd}/</code></pre>
-<p><b>Test:</b> put two records with the CLI from step 2, wait about a minute, and open the Bronze bucket. You should see <code>pos_bills_kds/ingest_date=…/hour=…/pricepulse-pos-bills-to-bronze-1-….gz</code> holding both bills, one per line. Compare that with today's route, which writes one file per bill.</p></section><section class="step"><div class="step-head"><span class="num">04</span><h3>Optional: a transform Lambda inside Firehose</h3><span class="time">15 min</span></div>
-<p>Firehose can hand each batch to a Lambda before writing it. Use it to validate, enrich or drop records. Records marked <code>ProcessingFailed</code> go to the error prefix, which is Firehose's version of your DLQ.</p>
-<pre><code># Lambda: pricepulse-fh-bill-transform  (Python 3.13, timeout 1 min)
-import base64, json
-from datetime import datetime, timezone
-
-def lambda_handler(event, context):
-    out = []
-    for r in event[&quot;records&quot;]:
-        try:
-            bill = json.loads(base64.b64decode(r[&quot;data&quot;]))
-            if bill.get(&quot;event_type&quot;) != &quot;POS_BILL_COMPLETED&quot; or not bill.get(&quot;event_id&quot;):
-                out.append({&quot;recordId&quot;: r[&quot;recordId&quot;], &quot;result&quot;: &quot;Dropped&quot;, &quot;data&quot;: r[&quot;data&quot;]})
-                continue
-            bill[&quot;ingested_at&quot;] = datetime.now(timezone.utc).isoformat()
-            data = base64.b64encode((json.dumps(bill) + &quot;\n&quot;).encode()).decode()
-            out.append({&quot;recordId&quot;: r[&quot;recordId&quot;], &quot;result&quot;: &quot;Ok&quot;, &quot;data&quot;: data})
-        except Exception:
-            # Firehose writes these to the error prefix instead of Bronze
-            out.append({&quot;recordId&quot;: r[&quot;recordId&quot;], &quot;result&quot;: &quot;ProcessingFailed&quot;, &quot;data&quot;: r[&quot;data&quot;]})
-    return {&quot;records&quot;: out}      # same recordIds, same count, or Firehose fails the batch</code></pre>
-<p>Then edit the Firehose stream → <b>Transform records: On</b> → pick the function. Keep the Lambda buffer at the default (about 1 MB / 60 s). The role Firehose created needs <code>lambda:InvokeFunction</code> on it; the console offers to add that.</p></section><section class="step"><div class="step-head"><span class="num">05</span><h3>Optional: Parquet and store-level partitions</h3><span class="time">20 min</span></div>
-<p>Two Firehose features push work from Glue into ingestion. Both are worth trying once, then switching off, because each adds a per-GB charge.</p>
-<table><tr><th>Feature</th><th>What it does</th><th>Catch</th></tr>
-<tr><td><b>Record format conversion</b></td><td>Writes Parquet instead of JSON, using the schema of a <b>Glue Data Catalog table</b> you point it at (e.g. <code>pricepulse_bronze.pos_bills_kds</code>)</td><td>The buffer size must be at least 64 MiB, so with your low volume files only appear when the timer fires. Nested <code>lines</code> must be in the table schema as <code>array&lt;struct&lt;…&gt;&gt;</code></td></tr>
-<tr><td><b>Dynamic partitioning</b></td><td>Reads <code>store_id</code> from each record and writes it into the folder path</td><td>Has to be chosen when you create the stream. Same 64 MiB minimum buffer. It is billed per GB and per S3 object</td></tr></table>
-<pre><code>Dynamic partitioning: Enabled   ·   Inline parsing for JSON: Enabled
-  Key name: store_id      JQ expression: .store_id
-S3 bucket prefix:
-  pricepulse/streaming/pos_bills_kds/store_id=!{partitionKeyFromQuery:store_id}/ingest_date=!{timestamp:yyyy-MM-dd}/</code></pre></section><section class="step"><div class="step-head"><span class="num">06</span><h3>Add a second reader: the low-stock Lambda</h3><span class="time">15 min</span></div>
-<p>This is how you get <b>fan-out</b> on Kinesis. SNS <i>pushed</i> a copy to each subscriber. On Kinesis each consumer <i>pulls</i> from the same stream on its own, with its own position.</p>
-<pre><code># Lambda: pricepulse-low-stock-alert  (trigger = the Kinesis stream)
-import base64, json, os, boto3
-sns = boto3.client(&quot;sns&quot;)
-TOPIC = os.environ[&quot;ALERTS_TOPIC_ARN&quot;]          # your existing pricepulse-pipeline-alerts topic
-
-def lambda_handler(event, context):
-    failures = []
-    for rec in event[&quot;Records&quot;]:
-        try:
-            bill = json.loads(base64.b64decode(rec[&quot;kinesis&quot;][&quot;data&quot;]))
-            if bill.get(&quot;low_stock_count&quot;, 0) &gt; 0:
-                sns.publish(TopicArn=TOPIC, Subject=f&quot;Low stock at {bill[&#x27;store_id&#x27;]}&quot;,
-                            Message=f&quot;Bill {bill[&#x27;invoice_id&#x27;]} pushed {bill[&#x27;low_stock_count&#x27;]} item(s) below reorder point&quot;)
-        except Exception:
-            failures.append({&quot;itemIdentifier&quot;: rec[&quot;kinesis&quot;][&quot;sequenceNumber&quot;]})
-            break      # on a stream, stop at the first failure so order is kept
-    return {&quot;batchItemFailures&quot;: failures}</code></pre>
-<p><b>Lambda → Add trigger → Kinesis</b>, stream <code>pricepulse-pos-bills-stream</code>:</p>
-<table><tr><th>Setting</th><th>Value</th><th>Why</th></tr>
-<tr><td>Starting position</td><td>LATEST</td><td>Only new bills. <code>TRIM_HORIZON</code> would replay the last 24 hours first, which is a good experiment to try once</td></tr>
-<tr><td>Batch size / window</td><td>100 / 5 s</td><td>Like your SQS trigger: fewer, larger invocations</td></tr>
-<tr><td>Report batch item failures</td><td>On</td><td>Lambda retries from the first failed record, not the whole batch</td></tr>
-<tr><td>Retry attempts / max record age</td><td>3 / 1 hour</td><td><b>Very important.</b> On a stream a failing record blocks everything behind it in that shard (a "poison pill"). With SQS other messages kept flowing</td></tr>
-<tr><td>Split batch on error</td><td>On</td><td>Halves the batch to isolate the bad record</td></tr>
-<tr><td>On-failure destination</td><td>a new SQS queue <code>pricepulse-kds-alert-dlq</code></td><td>Gets the <i>details</i> of what was skipped (shard and sequence range), not the bill itself. You re-read it from the stream while it is still retained</td></tr></table>
-<p class="note">Every standard consumer of a shard shares its 2 MB/s read limit (Firehose + this Lambda = 2). Fine at your volume. With many consumers you would turn on <b>enhanced fan-out</b>, which gives each one its own 2 MB/s pipe at extra cost.</p></section><section class="step"><div class="step-head"><span class="num">07</span><h3>Point the micro-batch at the new folder</h3><span class="time">10 min</span></div>
-<p>Your Step Functions schedule, the Glue job, the Silver/Gold tables and the Redshift upsert all stay. Only the input changes: fewer, bigger, gzipped JSON Lines files instead of one file per bill. That is actually better for Glue, because listing and opening thousands of tiny files is the slow part of today's job.</p>
-<pre><code># in your pricepulse-pos-stream-to-redshift script, only the source changes
-SOURCE = &quot;s3://nandy-pricepulse-bronze/pricepulse/streaming/pos_bills_kds/&quot;
-
-dyf = glueContext.create_dynamic_frame.from_options(
-    connection_type=&quot;s3&quot;,
-    connection_options={&quot;paths&quot;: [SOURCE], &quot;recurse&quot;: True},
-    format=&quot;json&quot;,                       # JSON Lines, .gz is read automatically
-    transformation_ctx=&quot;pos_bills_kds&quot;,  # bookmark key: only new Firehose files are read
-)
-# the rest (explode lines, dedupe on event_id, write Silver/Gold, upsert Redshift) stays the same</code></pre>
-<table><tr><th>Alternative you could study</th><th>How it differs</th></tr>
-<tr><td>Glue <b>streaming</b> job reading the Kinesis stream directly</td><td>Seconds of latency, no Bronze hop needed. But it runs and bills around the clock (minimum 2 DPUs), so it is expensive for 25 stores</td></tr>
-<tr><td>Redshift <b>streaming ingestion</b></td><td>A materialized view in Redshift reads the Kinesis stream directly (<code>CREATE EXTERNAL SCHEMA … FROM KINESIS</code>, then <code>REFRESH MATERIALIZED VIEW</code>). No Glue in the hot path; Bronze in S3 still comes from Firehose. A good next experiment, because only Kinesis (not SQS) makes it possible</td></tr></table></section><section class="step"><div class="step-head"><span class="num">08</span><h3>Register Bronze with Glue and Lake Formation</h3><span class="time">15 min</span></div>
-<ol>
-<li><b>Catalog table:</b> run a crawler on <code>s3://nandy-pricepulse-bronze/pricepulse/streaming/pos_bills_kds/</code> into <code>pricepulse_bronze</code>, or create the table by hand with partition keys <code>ingest_date</code>, <code>hour</code>. Partition projection (<code>projection.ingest_date.type=date</code>) avoids rerunning the crawler every day.</li>
-<li><b>Lake Formation:</b> the location is already under your registered Bronze bucket, so the same rules apply. Grant the Glue micro-batch role <code>SELECT</code> / <code>DESCRIBE</code> on the new table. If you turned on Parquet conversion in step 5, also grant the <b>Firehose role</b> <code>DESCRIBE</code> on the schema table, since Firehose reads the schema through the catalog.</li>
-<li><b>Athena check:</b> <code>SELECT store_id, count(*) FROM pricepulse_bronze.pos_bills_kds WHERE ingest_date = current_date GROUP BY 1;</code></li>
-</ol></section><section class="step"><div class="step-head"><span class="num">09</span><h3>Monitoring</h3><span class="time">10 min</span></div>
-<table><tr><th>Metric</th><th>Alarm when</th><th>Means</th></tr>
-<tr><td>Kinesis <code>WriteProvisionedThroughputExceeded</code></td><td>&gt; 0 for 5 min</td><td>The shard is full: add a shard or use <code>put_records</code> batches</td></tr>
-<tr><td>Kinesis <code>GetRecords.IteratorAgeMilliseconds</code></td><td>&gt; 10 min</td><td>A reader is falling behind. This replaces "SQS oldest message age"</td></tr>
-<tr><td>Firehose <code>DeliveryToS3.Success</code></td><td>&lt; 1</td><td>Files are not landing in Bronze</td></tr>
-<tr><td>Firehose <code>DeliveryToS3.DataFreshness</code></td><td>&gt; 900 s</td><td>Oldest record not yet written to S3</td></tr>
-<tr><td>Lambda <code>IteratorAge</code> (low-stock)</td><td>&gt; 10 min</td><td>The alert consumer is stuck, probably on a poison pill</td></tr></table>
-<p>Send them to your existing <code>pricepulse-pipeline-alerts</code> topic.</p></section><section class="step"><div class="step-head"><span class="num">10</span><h3>Cost and teardown</h3><span class="time">5 min</span></div>
-<table><tr><th>Piece</th><th>Rough cost at your volume (us-east-1)</th></tr>
-<tr><td>Kinesis stream, 1 provisioned shard</td><td>$0.015/shard-hour ≈ <b>$11 a month, even idle</b>, plus $0.014 per million PUT units</td></tr>
-<tr><td>Kinesis on-demand (for comparison)</td><td>$0.04/stream-hour ≈ $29 a month idle, plus $0.08/GB in</td></tr>
-<tr><td>Firehose</td><td>$0.029/GB, each record rounded up to 5 KB. Pennies here. Parquet adds $0.018/GB, dynamic partitioning $0.02/GB plus $0.005 per 1,000 objects</td></tr>
-<tr><td>Lambdas, S3</td><td>Effectively free tier</td></tr>
-<tr><td>Glue + Redshift micro-batch</td><td>Unchanged from today; still the biggest cost, so keep the store-hours schedule</td></tr></table>
-<p><b>Teardown, in this order:</b></p>
-<ol>
-<li>Point the backend back at SNS (or set <code>DATA_MODE=mock</code>).</li>
-<li>Lambda → low-stock function → Triggers → delete the Kinesis trigger.</li>
-<li>Firehose → delete <code>pricepulse-pos-bills-to-bronze</code>.</li>
-<li>Kinesis → delete <code>pricepulse-pos-bills-stream</code>. <b>This stops the hourly charge.</b> Records still in the stream are gone; files already in Bronze stay.</li>
-<li>Delete the two Lambdas, the <code>pricepulse-kds-alert-dlq</code> queue, the Firehose and Lambda IAM roles, their CloudWatch log groups, and the alarms from step 9.</li>
-<li>Next day: check <b>Billing → Bills → Kinesis</b> shows no new shard-hours.</li>
-</ol></section>
-
-<h2>Key differences to remember</h2>
-<table class='diff'><tr><th></th><th>SNS + SQS (built)</th><th>Kinesis + Firehose (this route)</th></tr><tr><td><b>Model</b></td><td>Push. SNS delivers a copy to each subscriber; SQS holds it until deleted</td><td>Pull. A log of records; each reader tracks its own position</td></tr><tr><td><b>Capacity</b></td><td>Unlimited, nothing to size</td><td>Shards: 1 MB/s or 1,000 records/s in, 2 MB/s out each. You size it (or pay more for on-demand)</td></tr><tr><td><b>Ordering</b></td><td>None with standard SNS/SQS (FIFO topics/queues add it, with limits)</td><td>Strict order <b>per shard</b>, so per <code>store_id</code> in your design. No order across shards</td></tr><tr><td><b>Replay</b></td><td>None. A deleted message is gone</td><td>Re-read anything still retained (24 h to 365 days) with <code>TRIM_HORIZON</code> or <code>AT_TIMESTAMP</code>. Good for backfills and new consumers</td></tr><tr><td><b>Fan-out</b></td><td>SNS subscriptions, with attribute filter policies</td><td>Several consumers read the same stream. They share 2 MB/s per shard unless you use enhanced fan-out. No server-side filters: consumers filter in code</td></tr><tr><td><b>Failures</b></td><td>Per message: retried, then moved to the DLQ. Others keep flowing</td><td>Per shard: a bad record blocks that shard until retries or max age run out. Use bisect, item failures and an on-failure destination</td></tr><tr><td><b>Writing to S3</b></td><td>Your Lambda, one file per bill</td><td>Firehose, no code, batched + compressed, optional Parquet and partitioning</td></tr><tr><td><b>Idle cost</b></td><td>About $0</td><td>About $11 a month for 1 provisioned shard</td></tr><tr><td><b>Fits when</b></td><td>Low, bursty event volume; per-message work; you want simple</td><td>High throughput, ordered processing, replay, several analytics readers, or direct Redshift/Glue streaming</td></tr></table>
-<p class="note"><b>Why the SNS/SQS choice still makes sense for PricePulse:</b> 25 stores is a low, bursty volume, and SNS/SQS cost nothing when idle. Kinesis pays off when you need ordering per key, replay, many analytics readers, or high throughput. It is worth building once so you can explain the trade-off in an interview.</p>
-
-<p class="src">Prices checked 14 Dec 2026: <a href="https://aws.amazon.com/kinesis/data-streams/pricing/">Kinesis Data Streams pricing</a> · <a href="https://aws.amazon.com/firehose/pricing/">Amazon Data Firehose pricing</a> · <a href="https://docs.aws.amazon.com/firehose/latest/dev/create-configure-backup.html#buffering-hints">Firehose buffering hints</a>. Confirm in the AWS Pricing Calculator before you build.</p>
+<h2>Why not Kinesis Data Streams?</h2>
+<p>Firehose takes bills straight from the app, so this route has no Kinesis data stream. A stream would add these things:</p>
+<table class="diff"><tr><th></th><th>This route: Firehose + SQS</th><th>With a Kinesis data stream</th></tr>
+<tr><td><b>Idle cost</b></td><td>$0</td><td>About $11 a month for one shard, even with no bills</td></tr>
+<tr><td><b>Order</b></td><td>Not guaranteed. The loader does not need it</td><td>Kept per shard, so per store</td></tr>
+<tr><td><b>Replay</b></td><td>Read the Bronze files again</td><td>Read the stream again, for 24 hours by default</td></tr>
+<tr><td><b>A bad record</b></td><td>Goes to the failed queue while others continue</td><td>Blocks its shard until it is skipped</td></tr>
+<tr><td><b>Many readers</b></td><td>Needs extra setup for each reader</td><td>Built in</td></tr></table>
+<p>For 25 stores, Firehose and SQS are enough. Kinesis pays off with strict order, replay or many readers.</p>
+<p class="src">Kinesis price checked 14 Dec 2026: <a href="https://aws.amazon.com/kinesis/data-streams/pricing/">Kinesis Data Streams pricing</a>. Code: <code>lambda_functions/pricepulse-pos-loader/lambda_function.py</code>.</p>
 </div></body></html>
