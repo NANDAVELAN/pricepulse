@@ -22,7 +22,7 @@ REDSHIFT_ROLE_ARN = os.environ["REDSHIFT_ROLE_ARN"]  # the role Redshift itself 
 PREFIX = "pricepulse/streaming/pos_bills/"
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Same columns as bills_out and lines_out in glue_scripts/pricepulse-pos-stream-to-redshift.py, so change both together
+# Same columns as the two POS tables in redshift_schema.md
 BILL_COLUMNS = (
     "event_id, invoice_id, store_id, store_sk, date_sk, event_ts, payment_mode, payment_status, line_count, item_count, "
     "subtotal_amt, discount_pct, discount_amt, taxable_amt, gst_amt, round_off_amt, total_amt, ingested_at, bill_date"
@@ -133,7 +133,7 @@ def chunks(rows):
 
 
 def unload(table, columns, days):
-    """Rewrites the Gold S3 folder of each day from Redshift. bill_date becomes the folder name, as in the Glue jobs."""
+    """Rewrites the Gold S3 folder of each day from Redshift. bill_date becomes the folder name."""
     # shortcut: a day whose only bills all moved to another day keeps its old files; delete that folder by hand if it happens
     dates = ", ".join(f"''{d}''" for d in days)
     # PARALLEL OFF: otherwise Redshift writes one tiny file per row

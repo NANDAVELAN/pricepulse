@@ -7,12 +7,11 @@ Background for anyone, human or AI assistant, picking up this project. The [READ
 | Part | Status |
 |---|---|
 | Batch pipeline (Bronze → Silver → Gold → Redshift) | Working, run by hand |
-| Streaming path (Firehose → S3 → Glue → Redshift) | Working, loader run by hand; checked on 2026-12-14 with real bills, including one sent twice |
+| Streaming path (Firehose → S3 → SQS → Lambda → Redshift and Gold S3) | Working, loads by itself; tested live on 2026-12-15: a real bill was in Redshift after 72 seconds, and the same bill sent twice counted once |
 | Console checkout in AWS mode | Working; sends each bill to Firehose |
 | Price sync (Sync prices button → SQS → Lambda) | Working; a normal sync, a duplicate message and a final failure were tested live |
 | Undo of a price sync | Working; tested live on 2026-12-15: a sync changed 44 of 50 prices, Undo restored all of them, and a second Undo was refused |
 | Price model (`ml/`) | Used by every price sync; retrained by hand |
-| 15-minute schedule for the POS loader | Exists but **disabled** on purpose: each run costs money even with no new bills |
 | Hosted console (EC2, CloudFront, Cognito) | Deployed on 2026-12-15; see [docs/deployment.md](docs/deployment.md). **Sync prices** is off there |
 | Infrastructure as code | None; everything was created in the AWS Console or with the AWS CLI |
 
@@ -26,8 +25,12 @@ POS bills
   Bill button -> FastAPI app
     -> Firehose  pricepulse-pos-bills-stream
     -> S3        nandy-pricepulse-bronze/pricepulse/streaming/pos_bills/ingest_date=YYYY-MM-DD/
-    -> Glue job  pricepulse-pos-stream-to-redshift   (run by Step Functions)
-    -> Redshift  gold_fact_pos_bills, gold_fact_pos_bill_lines
+    -> SQS       pricepulse-pos-load-q   (S3 sends one message per new file)
+    |              after 3 failed tries -> pricepulse-pos-load-dlq
+    |                                        -> CloudWatch alarm -> SNS pricepulse-pipeline-alerts
+    -> Lambda    pricepulse-pos-loader
+         -> Redshift  gold_fact_pos_bills, gold_fact_pos_bill_lines
+         -> Gold S3   the same two tables, one Parquet file per day, written by Redshift UNLOAD
 
 Competitor price sync
 
@@ -47,9 +50,11 @@ Competitor price sync
 |---|---|---|
 | `nandy-pricepulse-bronze`, `-silver`, `-gold` | S3 buckets | Data lake. Bronze also holds the price sync status files |
 | `pricepulse-pos-bills-stream` | Firehose stream (Direct PUT) | Writes bills to Bronze as JSON Lines, under `ingest_date=` (UTC) |
-| `pricepulse-pos-stream-to-redshift` | Glue job | Loads new bill files into Redshift, one row per `event_id` |
-| `pricepulse-pos-microbatch` | Step Functions state machine | Runs the POS Glue job |
-| `pricepulse-pos-every-15-min` | EventBridge schedule | Would start the state machine every 15 minutes; **disabled** |
+| `pricepulse-pos-load-q` | SQS queue (Standard) | One message per new bill file, from the S3 event notification on Bronze. Visibility timeout 360 s, retention 4 days, 3 tries |
+| `pricepulse-pos-load-dlq` | SQS dead-letter queue | Keeps messages that failed 3 times, for 14 days |
+| `pricepulse-pos-loader` | Lambda | Loads bills into Redshift and Gold S3, one row per `event_id`. SQS trigger: batch size 10, at most 2 at once |
+| `pricepulse-pos-loader-role` | IAM role | Permissions of that Lambda; see [Gotchas](#gotchas) |
+| `pricepulse-pos-load-dlq-not-empty` | CloudWatch alarm | Fires when a bill file reaches the dead-letter queue |
 | `pricepulse-price-sync-q` | SQS queue (Standard) | Holds one message per sync. Visibility timeout 360 s, retention 1 hour, 3 tries |
 | `pricepulse-price-sync-dlq` | SQS dead-letter queue | Keeps messages that failed 3 times, for 14 days |
 | `pricepulse-price-sync` | Lambda | Sets the new prices. SQS trigger: batch size 1, at most 2 at once |
@@ -71,7 +76,17 @@ Not listed: Redshift Serverless, which Glue reaches through a JDBC connection, a
 3. Builds the bill with `billing.py`, which mock mode also uses. Returns 400 for an unknown product or too little stock.
 4. Sends a `POS_BILL_COMPLETED` event to Firehose (`PosBillCompletedEvent` in `models.py`). Returns 502 if that fails, and the cart is kept.
 
-The Glue loader reads these field names directly, so a change to the event model needs a matching change in `glue_scripts/pricepulse-pos-stream-to-redshift.py`.
+The loader Lambda reads these field names directly, so a change to the event model needs a matching change in `lambda_functions/pricepulse-pos-loader/lambda_function.py`.
+
+## How a bill is loaded
+
+1. Firehose writes a file to Bronze at most 60 seconds after the bill. S3 sends a message for it to `pricepulse-pos-load-q`.
+2. The Lambda reads the file and checks every value, because the SQL is built as text. A bad bill, or a store or product that is not in the warehouse, fails only that file's message.
+3. In one Redshift transaction it locks `gold_fact_pos_bills`, deletes any earlier copy of the same `event_id`, inserts the bill and its lines, and runs `UNLOAD` to rewrite the touched days in Gold S3.
+4. It adds new days to the Glue catalog, so Athena can read them.
+5. The console reloads its screens 90 seconds after a bill.
+
+If a load fails, Redshift undoes its table changes, but S3 files already deleted or written stay that way until a retry rewrites the day. To load a Bronze file again, copy it onto itself or invoke the Lambda with its key; repeats are safe.
 
 ## How a price sync works
 
@@ -120,7 +135,8 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 - **Server clock only.** Bill times never come from the browser.
 - **GST per line.** Each line is taxed at the product's `tax_rate`, after its share of the discount. `computeBillPreview` in `billing.js` repeats the same steps for the screen, so change both together.
 - **Unknown returned products stay empty.** The source names only the order, so `gold_fact_returns.product_sk` is filled only for single-product orders.
-- **Batch jobs replace whole tables** (`static` overwrite). The POS loader must stay `dynamic`, because it writes only the days it touched.
+- **Batch jobs replace whole tables** (`static` overwrite). The POS loader replaces only the days it touched.
+- **POS bills have no Silver copy.** Every value is checked in the Lambda, and Bronze keeps the original files.
 - **Invoice suffix**, such as `INV-S001-000124-9F3A1C`. The number comes from counting `gold_fact_orders`, which POS bills never enter, so it does not advance. The suffix keeps each invoice unique.
 - **Separate POS tables.** Bills go to `gold_fact_pos_bills` and `gold_fact_pos_bill_lines`, not the batch fact tables, because a batch run replaces those. `AwsStoreService` adds both together for sales, and subtracts bills made after the latest stock count from the stock.
 
@@ -128,12 +144,14 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 
 - **Two things are called `.env`:** the Python virtual environment at the project root, and the settings file in `store-console/backend/`.
 - **A Glue job needs the Redshift connection attached** under Job details → Connections. Naming it in the script is not enough; without it the job fails with "The connection attempt failed".
-- **Each bill sent to Firehose must end with a newline.** Firehose joins bills into one file, and the Glue loader reads one bill per line.
+- **Each bill sent to Firehose must end with a newline.** Firehose joins bills into one file, and the loader reads one bill per line.
 - **Empty Cognito settings turn the login off.** That is meant for local use; a hosted app must have both `COGNITO_USER_POOL_ID` and `COGNITO_CLIENT_ID`.
 - **Start the hosted server with `deploy/pricepulse-cost.ps1 start`.** Its address changes on every start, and CloudFront must be told the new one.
-- **Silver to Gold and the POS loader need two VPC endpoints** (`glue` and `sts`), which bill every hour. Run `deploy/pricepulse-cost.ps1 glue-on` before those jobs and `glue-off` after. The 15-minute schedule needs them all the time.
+- **Silver to Gold needs two VPC endpoints** (`glue` and `sts`), which bill every hour. Run `deploy/pricepulse-cost.ps1 glue-on` before that job and `glue-off` after. The POS loader does not need them.
 - **A new `gold` table needs a Redshift grant** for the hosted app's role; see [docs/deployment.md](docs/deployment.md#permissions-of-the-servers-role).
-- **The POS loader depends on its job bookmark** to read only new files.
+- **Setting a bucket notification replaces the whole configuration.** Read the current one on `nandy-pricepulse-bronze` first, or the POS loader stops getting files.
+- **The POS loader's role** needs `s3:GetObject` on the bill files, the Redshift Data API on the workgroup, its queue, and `glue:GetTable` and `glue:BatchCreatePartition` on the two Gold tables. Its Redshift user, `IAMR:pricepulse-pos-loader-role`, needs SELECT on the store and product tables and SELECT, INSERT, DELETE on the two POS tables. The Gold files are written by Redshift's own role, named in `REDSHIFT_ROLE_ARN`.
+- **`UNLOAD` needs `PARALLEL OFF`.** Without it, Redshift writes one tiny file per row.
 - **The price sync Lambda needs `SYNC_TOPIC_ARN`** to send emails. If it is empty, syncs work but no email is sent.
 - **`MAX_TRIES` in the Lambda must match Maximum receives on the queue** (both 3). Otherwise a sync is marked FAILED while SQS is still retrying, or only by the app's 25-minute limit.
 - **Do not resend a message from the dead-letter queue.** Its sync is normally already marked FAILED, so the Lambda skips it. Press **Sync prices** again instead.
@@ -142,9 +160,7 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 
 ## Open work
 
-1. Enable the 15-minute schedule if the loader should run by itself.
-2. Load POS bills as they arrive, so sales and stock are up to date without running the Glue job.
-3. Add automated tests for the Glue scripts.
+1. Add automated tests for the Glue scripts.
 
 ## Rules for changes
 

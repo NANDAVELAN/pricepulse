@@ -5,7 +5,7 @@ Shows what costs money in AWS, and stops or starts the parts that can be paused.
   .\deploy\pricepulse-cost.ps1 stop -WhatIf    shows what stop would do
   .\deploy\pricepulse-cost.ps1 stop
   .\deploy\pricepulse-cost.ps1 start
-  .\deploy\pricepulse-cost.ps1 glue-on       creates the VPC endpoints that two Glue jobs need
+  .\deploy\pricepulse-cost.ps1 glue-on       creates the VPC endpoints that the Silver to Gold Glue job needs
   .\deploy\pricepulse-cost.ps1 glue-off      deletes them, because they bill every hour
 #>
 [CmdletBinding(SupportsShouldProcess)]
@@ -13,7 +13,6 @@ param([Parameter(Mandatory)][ValidateSet('status', 'stop', 'start', 'glue-on', '
 
 $ErrorActionPreference = 'Stop'
 $env:AWS_DEFAULT_REGION = 'us-east-1'
-$scheduleName = 'pricepulse-pos-every-15-min'
 $glueServices = 'com.amazonaws.us-east-1.glue', 'com.amazonaws.us-east-1.sts'
 
 function Invoke-Aws {
@@ -51,7 +50,6 @@ function Show-RunningWork {
 
 function Show-Status {
     $server = Get-Server
-    $schedule = Invoke-Aws scheduler get-schedule --name $scheduleName
     $endpoints = @(Get-GlueEndpoint)
     $now = [DateTime]::UtcNow
     $rpuSeconds = Invoke-Aws cloudwatch get-metric-statistics --namespace AWS/Redshift-Serverless --metric-name ComputeSeconds --dimensions Name=Workgroup,Value=pricepulse-wg --start-time $now.AddDays(-7).ToString('s') --end-time $now.ToString('s') --period 604800 --statistics Sum --query 'sum(Datapoints[].Sum)'
@@ -59,7 +57,6 @@ function Show-Status {
     # Prices: us-east-1 list prices, December 2026
     $rows = @(
         [pscustomobject]@{ Resource = 'Server pricepulse-app'; State = if ($server) { $server.State } else { 'not found' }; Cost = if ($server.State -eq 'running') { '$0.32 a day + disk' } else { 'disk only, $0.64 a month' }; Stop = 'yes' }
-        [pscustomobject]@{ Resource = "Schedule $scheduleName"; State = $schedule.State; Cost = 'a Glue run every 15 minutes when enabled'; Stop = 'yes' }
         [pscustomobject]@{ Resource = 'Redshift pricepulse-wg'; State = 'starts on demand'; Cost = 'at least ${0:n2} in the last 7 days' -f ($rpuSeconds / 3600 * 0.375); Stop = 'no: stops by itself when nothing queries it' }
         foreach ($service in $glueServices) {
             $e = $endpoints | Where-Object Service -eq $service
@@ -87,16 +84,6 @@ function Show-Status {
 switch ($Action) {
     'status' { Show-Status }
     'stop' {
-        $schedule = Invoke-Aws scheduler get-schedule --name $scheduleName
-        if ($schedule.State -eq 'DISABLED') { "Already disabled: schedule $scheduleName" }
-        elseif ($PSCmdlet.ShouldProcess("schedule $scheduleName", 'Disable')) {
-            $schedule.State = 'DISABLED'
-            $file = Join-Path ([IO.Path]::GetTempPath()) 'pricepulse-schedule.json'
-            [IO.File]::WriteAllText($file, ($schedule | Select-Object -ExcludeProperty Arn, CreationDate, LastModificationDate -Property * | ConvertTo-Json -Depth 20))
-            Invoke-Aws scheduler update-schedule --cli-input-json "file://$file" | Out-Null
-            "Disabled: schedule $scheduleName"
-        }
-
         $server = Get-Server
         if ($server.State -ne 'running') { "Not running: server pricepulse-app" }
         elseif ($PSCmdlet.ShouldProcess("server pricepulse-app ($($server.Id))", 'Stop')) {
@@ -107,7 +94,6 @@ switch ($Action) {
     }
     'start' {
         if ($PSCmdlet.ShouldProcess('server pricepulse-app and CloudFront', 'Start')) { & (Join-Path $PSScriptRoot 'start-server.ps1') }
-        "The schedule $scheduleName stays as it is, because each run costs money. Enable it in the EventBridge Scheduler console if you want it."
     }
     'glue-on' {
         # The endpoints must sit where the Glue connection runs, so its own settings are the source
@@ -128,7 +114,7 @@ switch ($Action) {
                 if ((Get-Date) -gt $deadline) { throw 'The endpoints are not ready after 10 minutes. Check them in the VPC console' }
                 Start-Sleep -Seconds 10
             }
-            'Ready: you can run the Glue jobs. Run glue-off when they have finished, because the endpoints cost about $0.02 an hour'
+            'Ready: you can run Silver to Gold. Run glue-off when it has finished, because the endpoints cost about $0.02 an hour'
         }
     }
     'glue-off' {
@@ -140,7 +126,7 @@ switch ($Action) {
             if ($PSCmdlet.ShouldProcess("VPC endpoint $($e.Service) ($($e.Id))", 'Delete')) {
                 $failed = Invoke-Aws ec2 delete-vpc-endpoints --vpc-endpoint-ids $e.Id --query 'Unsuccessful[].Error.Message'
                 if ($failed) { throw "Could not delete $($e.Service): $failed" }
-                "Deleted: $($e.Service). Silver to Gold and the POS loader need glue-on before they can run"
+                "Deleted: $($e.Service). Silver to Gold needs glue-on before it can run"
             }
         }
     }

@@ -15,7 +15,7 @@ LAMBDA = Path(__file__).resolve().parents[3] / "lambda_functions" / "pricepulse-
 PREFIX = "pricepulse/streaming/pos_bills/ingest_date=2026-12-15/"
 E1, E2 = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 
-# Same columns and order as bills_out and lines_out in glue_scripts/pricepulse-pos-stream-to-redshift.py
+# Same columns and order as the two POS tables in redshift_schema.md
 BILL_COLS = ("event_id, invoice_id, store_id, store_sk, date_sk, event_ts, payment_mode, payment_status, line_count, item_count, "
              "subtotal_amt, discount_pct, discount_amt, taxable_amt, gst_amt, round_off_amt, total_amt, ingested_at, bill_date")
 LINE_COLS = ("bill_line_id, event_id, invoice_id, store_id, store_sk, product_id, product_sk, date_sk, line_item_seq, qty, unit_price, "

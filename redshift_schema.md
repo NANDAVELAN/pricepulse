@@ -567,7 +567,7 @@ SORTKEY ( effective_date, date_sk );
 
 ## 6. POS Streaming Tables
 
-Loaded by `glue_scripts/pricepulse-pos-stream-to-redshift.py`. The table inventory, relationships and DDLs above cover only the 13 batch tables.
+Loaded by the Lambda in `lambda_functions/pricepulse-pos-loader/`. The table inventory, relationships and DDLs above cover only the 13 batch tables.
 
 ### 6.1 `gold.gold_fact_pos_bills`
 - **Merge key used by the loader:** `event_id`

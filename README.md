@@ -16,7 +16,7 @@ This is a learning project. The products and competitor prices are real; the cos
 - **POS billing:** calculates discount, GST at each product's own rate and round-off, then publishes each completed bill as an event.
 - **Batch pipeline:** cleans 12 source datasets (about 700,000 rows) and loads a Redshift warehouse.
 - **Data:** 50 real grocery products with real names, brands and pack sizes. Their costs, stock, customers and sales history are simulated.
-- **Streaming pipeline:** carries POS bills from the till to Redshift in small batches.
+- **Streaming pipeline:** carries POS bills from the till to Redshift and the Gold lake, 1 to 2 minutes after each sale.
 - **Price sync:** press **Sync prices** to read competitor prices from spencers.in and reprice the selected store with a small sales model. A queue retries a failed sync, and an email reports the result. Undo reverses the last sync.
 - **Chat:** turns a question into read-only SQL through Hugging Face, with OpenRouter as the fallback.
 
@@ -35,7 +35,11 @@ flowchart LR
     subgraph Streaming
         API[FastAPI backend] -->|bill event| FH[Amazon Data Firehose]
         FH --> BS[(S3 Bronze: JSON bills)]
-        BS -->|Glue: POS stream to Redshift| R
+        BS -->|new file event| PQ[SQS queue]
+        PQ --> PB[Lambda: POS loader]
+        PB --> R
+        R -->|UNLOAD, per day| G
+        PQ -->|after 3 failed tries| PDLQ[Dead-letter queue]
     end
     subgraph Price sync
         WEB[spencers.in] -->|crawl on button press| API
@@ -51,13 +55,13 @@ flowchart LR
     R -->|Redshift Data API| API
 ```
 
-Step Functions runs the Glue jobs. The POS loader also writes Silver and Gold copies of each bill to S3. [context.md](context.md#architecture) lists each AWS resource and explains both flows step by step. A [larger diagram](diagrams/pipeline2.png) shows the same flows with resource names; edit [its HTML source](diagrams/pipeline2.html) to change it.
+Step Functions runs the two batch Glue jobs. POS bills have no Silver copy: the loader Lambda writes Redshift, and Redshift writes the Gold files. [context.md](context.md#architecture) lists each AWS resource and explains both flows step by step. The [POS route page](diagrams/kinesis_firehose_route.html) explains the bill flow in plain words. A [larger diagram](diagrams/pipeline2.png) shows the same flows with resource names; edit [its HTML source](diagrams/pipeline2.html) to change it.
 
 ### The parts, end to end
 
 1. **Lakehouse.** Glue (PySpark) jobs clean 12 source files into Silver, then build Gold tables and load them into Redshift.
 2. **Warehouse.** The `gold` schema is a galaxy schema: 6 dimension tables shared by 7 batch fact tables (orders, sales, payments, returns, inventory, competitor prices and price changes), plus 2 tables for POS bills. See [redshift_schema.md](redshift_schema.md).
-3. **POS bills.** Pressing **Bill** sends an event to Firehose, which writes JSON Lines to S3. A Glue job loads them into Redshift, one row per `event_id`, so a repeated event does not create a second bill.
+3. **POS bills.** Pressing **Bill** sends an event to Firehose, which writes JSON Lines to S3. Each new file sends a message through SQS to a Lambda, which loads the bills into Redshift and rewrites that day in Gold S3. There is one row per `event_id`, so a repeated event does not create a second bill.
 4. **Price sync.** The app collects competitor prices and sends them through SQS to a Lambda, which decides the new prices. See [below](#how-the-dynamic-pricing-works).
 5. **Chat.** An LLM turns a question into SQL. The backend accepts only a single `SELECT` without system tables, limits the rows, and runs it on Redshift. If no LLM answers, the app replies with prepared answers from live data.
 6. **Hosting.** The console runs on an EC2 server behind CloudFront, with a Cognito login. See [docs/deployment.md](docs/deployment.md).
@@ -66,7 +70,7 @@ Step Functions runs the Glue jobs. The POS loader also writes Silver and Gold co
 
 ![Original PricePulse AWS architecture blueprint](pipeline1.png)
 
-This blueprint is the project's starting point, not a picture of what is deployed. For example, it shows Kinesis and Flink where this version uses Firehose and a Glue batch job. The price model runs inside a Lambda instead of SageMaker. QuickSight, Bedrock and API Gateway are not built.
+This blueprint is the project's starting point, not a picture of what is deployed. For example, it shows Kinesis and Flink where this version uses Firehose, SQS and a Lambda. The price model runs inside a Lambda instead of SageMaker. QuickSight, Bedrock and API Gateway are not built.
 
 ## How the dynamic pricing works
 
@@ -172,7 +176,7 @@ To save credits, stop the server when you are not using it:
 .\deploy\pricepulse-cost.ps1 start
 ```
 
-Two of the Glue jobs (Silver to Gold, and the POS loader) need VPC endpoints that bill every hour. Create them only while you run those jobs:
+The Silver to Gold Glue job needs VPC endpoints that bill every hour. Create them only while you run it:
 
 ```powershell
 .\deploy\pricepulse-cost.ps1 glue-on
@@ -196,8 +200,8 @@ The tests use fake AWS clients, so they never contact AWS. The Glue scripts have
 
 | Path | Contents |
 |---|---|
-| `glue_scripts/` | The three Glue jobs: two batch, one for POS bills |
-| `lambda_functions/` | One Lambda, which sets prices after a sync |
+| `glue_scripts/` | The two batch Glue jobs |
+| `lambda_functions/` | Two Lambdas: one sets prices after a sync, one loads POS bills |
 | `ml/` | Trains the price model from Redshift (`pip install -r ml/requirements.txt`, then `python ml/train_price_model.py`) |
 | `deploy/` | Scripts that redeploy the hosted console, and show, stop and start what costs money |
 | `docs/deployment.md` | How the hosted console works and how to run it |
@@ -212,6 +216,6 @@ The source CSVs are not in the repo.
 
 ## Known limits
 
-- A new bill reaches the sales and stock figures only after the POS Glue job runs. Until then an item can be oversold.
+- A new bill reaches the sales and stock figures after 1 to 2 minutes. Until then the last items can be oversold.
 - The local console has no login, so keep it on your own machine. The hosted one needs a Cognito login, and every user can do everything in it.
 

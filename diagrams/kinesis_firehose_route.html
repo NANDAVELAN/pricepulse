@@ -57,7 +57,7 @@ h2+p+h3,pre+h3,table+h3,p+h3{margin-top:1.6rem}
 <text x="588" y="221" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">ALARM</text>
 <path d="M 876,160 V 304" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
 <text x="884" y="236" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.08em">1 REPLACE</text>
-<path d="M 808,336 H 752" fill="none" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+<path d="M 808,336 H 752" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
 <text x="780" y="325" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">2 COPY</text>
 <rect x="40" y="96" width="136" height="64" rx="6" fill="#f5f5f5"/>
 <rect x="40" y="96" width="136" height="64" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
@@ -108,7 +108,7 @@ h2+p+h3,pre+h3,table+h3,p+h3{margin-top:1.6rem}
 <text x="876" y="344" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Redshift</text>
 <text x="876" y="360" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">2 POS fact tables</text>
 <rect x="616" y="304" width="136" height="64" rx="6" fill="#f5f5f5"/>
-<rect x="616" y="304" width="136" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1" stroke-dasharray="4,3"/>
+<rect x="616" y="304" width="136" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
 <rect x="624" y="312" width="20" height="12" rx="2" fill="none" stroke="#bf4520" stroke-width="0.8"/>
 <text x="634.0" y="321" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">S3</text>
 <text x="684" y="344" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Gold</text>
@@ -118,15 +118,11 @@ h2+p+h3,pre+h3,table+h3,p+h3{margin-top:1.6rem}
 <rect x="40" y="432" width="14" height="10" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/><text x="60" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">New in this route</text>
 <rect x="170" y="432" width="14" height="10" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75"/><text x="190" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Already there</text>
 <rect x="280" y="432" width="14" height="10" rx="2" fill="rgba(79,93,117,0.10)" stroke="#5a6580"/><text x="300" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Your app</text>
-<text x="370" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Dashed arrow: failure path, or a step still to be built</text>
+<text x="370" y="440" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Dashed arrow: failure path</text>
 </svg></div>
 
-<h2>What is ready</h2>
-<table><tr><th>Part</th><th>Status on 15 Dec 2026</th></tr>
-<tr><td>Bill button → Firehose → Bronze S3</td><td>Working in AWS</td></tr>
-<tr><td>Loader Lambda, for Redshift and Gold S3</td><td>Code written and tested on the PC with a fake AWS. Not deployed yet</td></tr>
-<tr><td>Queues, role, S3 notification, alarm</td><td>Not created yet</td></tr>
-<tr><td>Glue job <code>pricepulse-pos-stream-to-redshift</code></td><td>The loader in use until the new route passes its test</td></tr></table>
+<h2>Status</h2>
+<p>Live since 15 Dec 2026. In the first test, a real bill was in Redshift 72 seconds after <b>Bill</b> was pressed. The same bill sent twice counted once, and Redshift and Gold S3 had the same totals. The old Glue loader and the Silver copies of POS bills were removed.</p>
 
 <h2>How one bill travels</h2>
 <section class="step"><div class="step-head"><span class="num">01</span><h3>The app sends the bill to Firehose</h3></div>
@@ -198,12 +194,11 @@ while True:
 <tr><td>An older copy of a bill is retried after a newer one has loaded</td><td>The older copy replaces the newer one. This is a known limit, and rare</td></tr></table>
 
 <h2>What changes from the old loader</h2>
-<table class="diff"><tr><th></th><th>Old: Glue job</th><th>New: Lambda</th></tr>
-<tr><td><b>Starts</b></td><td>By hand. A 15-minute schedule exists but is off, because every run costs money</td><td>By itself, for each new file</td></tr>
+<table class="diff"><tr><th></th><th>Old: Glue job (removed)</th><th>New: Lambda</th></tr>
+<tr><td><b>Starts</b></td><td>By hand. Its 15-minute schedule was off, because every run cost money</td><td>By itself, for each new file</td></tr>
 <tr><td><b>Writes</b></td><td>Silver S3, Gold S3 and Redshift</td><td>Redshift and Gold S3. No Silver</td></tr>
 <tr><td><b>Needs</b></td><td>Two VPC endpoints that bill every hour</td><td>No VPC endpoints</td></tr>
 <tr><td><b>Costs</b></td><td>A Glue run each time</td><td>Queue and Lambda close to $0. Each load wakes Redshift, about $0.05</td></tr></table>
-<p class="note"><b>Do not run both.</b> Once the Lambda writes Gold, the POS Glue job must stay off. It rebuilds a day's Gold files from Silver, and Silver will not have the new bills, so they would disappear from Gold S3.</p>
 
 <h2>Why not Kinesis Data Streams?</h2>
 <p>Firehose takes bills straight from the app, so this route has no Kinesis data stream. A stream would add these things:</p>
