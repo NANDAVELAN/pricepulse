@@ -137,6 +137,18 @@ Redshift is extra: every page view can wake it, and it bills $0.375 per RPU-hour
 
 ### Saving credits
 
+`deploy/pricepulse-cost.ps1` has five commands:
+
+| Command | What it does | Saves |
+|---|---|---|
+| `status` | Shows the project's parts, their cost and any running job. Changes nothing | – |
+| `stop` | Stops the server | About $0.32 a day ($10 a month) while stopped |
+| `start` | Starts the server and points CloudFront at its new address | – |
+| `glue-off` | Deletes the two VPC endpoints | About $0.48 a day ($14.60 a month) while deleted |
+| `glue-on` | Creates them again, before a Silver to Gold run | – |
+
+POS bills load through a Lambda, which needs neither the server nor the endpoints.
+
 | Part | When it costs money | What `stop` does |
 |---|---|---|
 | Server | Every hour it runs | Stops it. The site is offline until `start` |
@@ -159,7 +171,7 @@ Wait for "Ready", run the job, and when it has finished:
 
 `glue-off` refuses to run while a Glue job or state machine is running. `glue-on` reads the subnet and security group from the Glue connection `pricepulse-redshift-conn`, so do not delete that connection. The endpoints hold no data, and they are the only thing the script ever deletes.
 
-Redshift also has its own endpoint in the VPC, which AWS manages; `status` leaves it out. There are no Kinesis data streams in this project. `status` warns if one appears, or a NAT gateway, an Elastic IP, another running server, a SageMaker endpoint or an active Glue trigger.
+Redshift also has its own endpoint in the VPC, which AWS manages; `status` leaves it out. `status` checks only this project's own parts; look at AWS Billing for anything else in the account.
 
 ## Troubleshooting
 

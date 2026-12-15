@@ -66,18 +66,6 @@ function Show-Status {
     )
     $rows | Format-Table -AutoSize -Wrap
 
-    # Nothing here is part of the project today. If one appears, it bills by the hour.
-    $unexpected = [ordered]@{
-        'Kinesis data stream (can only be deleted)' = { Invoke-Aws kinesis list-streams --query 'StreamNames' }
-        'NAT gateway'                               = { Invoke-Aws ec2 describe-nat-gateways --filter Name=state,Values=available --query 'NatGateways[].NatGatewayId' }
-        'Elastic IP'                                = { Invoke-Aws ec2 describe-addresses --query 'Addresses[].PublicIp' }
-        'Other running server'                      = { Invoke-Aws ec2 describe-instances --filters Name=instance-state-name,Values=running --query "Reservations[].Instances[?!(Tags[?Key=='Name' && Value=='pricepulse-app'])][].InstanceId" }
-        'SageMaker endpoint'                        = { Invoke-Aws sagemaker list-endpoints --query 'Endpoints[].EndpointName' }
-        'Enabled Glue trigger'                      = { Invoke-Aws glue get-triggers --query "Triggers[?State=='ACTIVATED'].Name" }
-    }
-    foreach ($kind in $unexpected.Keys) {
-        foreach ($name in & $unexpected[$kind]) { Write-Warning "${kind}: $name may be billing by the hour. This script does not manage it." }
-    }
     Show-RunningWork
 }
 

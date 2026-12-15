@@ -168,7 +168,7 @@ The console can also run on AWS: an EC2 server behind CloudFront (HTTPS), with a
 .\deploy\redeploy.ps1
 ```
 
-To save credits, stop the server when you are not using it:
+To save credits, stop the server when you are not using it. That saves about $10 a month:
 
 ```powershell
 .\deploy\pricepulse-cost.ps1 status
@@ -176,7 +176,7 @@ To save credits, stop the server when you are not using it:
 .\deploy\pricepulse-cost.ps1 start
 ```
 
-The Silver to Gold Glue job needs VPC endpoints that bill every hour. Create them only while you run it:
+The Silver to Gold Glue job needs two VPC endpoints that cost about $14.60 a month. Create them only while you run it:
 
 ```powershell
 .\deploy\pricepulse-cost.ps1 glue-on

@@ -12,7 +12,7 @@ Background for anyone, human or AI assistant, picking up this project. The [READ
 | Price sync (Sync prices button → SQS → Lambda) | Working; a normal sync, a duplicate message and a final failure were tested live |
 | Undo of a price sync | Working; tested live on 2026-12-15: a sync changed 44 of 50 prices, Undo restored all of them, and a second Undo was refused |
 | Price model (`ml/`) | Used by every price sync; retrained by hand |
-| Hosted console (EC2, CloudFront, Cognito) | Deployed on 2026-12-15; see [docs/deployment.md](docs/deployment.md). **Sync prices** is off there |
+| Hosted console (EC2, CloudFront, Cognito) | Deployed on 2026-12-15, and redeployed that day with POS bills in the overview, sales and stock; see [docs/deployment.md](docs/deployment.md). **Sync prices** is off there |
 | Infrastructure as code | None; everything was created in the AWS Console or with the AWS CLI |
 
 ## Architecture
@@ -147,7 +147,7 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 - **Each bill sent to Firehose must end with a newline.** Firehose joins bills into one file, and the loader reads one bill per line.
 - **Empty Cognito settings turn the login off.** That is meant for local use; a hosted app must have both `COGNITO_USER_POOL_ID` and `COGNITO_CLIENT_ID`.
 - **Start the hosted server with `deploy/pricepulse-cost.ps1 start`.** Its address changes on every start, and CloudFront must be told the new one.
-- **Silver to Gold needs two VPC endpoints** (`glue` and `sts`), which bill every hour. Run `deploy/pricepulse-cost.ps1 glue-on` before that job and `glue-off` after. The POS loader does not need them.
+- **Silver to Gold needs two VPC endpoints** (`glue` and `sts`), which cost about $14.60 a month. Run `deploy/pricepulse-cost.ps1 glue-on` before that job and `glue-off` after. The POS loader does not need them.
 - **A new `gold` table needs a Redshift grant** for the hosted app's role; see [docs/deployment.md](docs/deployment.md#permissions-of-the-servers-role).
 - **Setting a bucket notification replaces the whole configuration.** Read the current one on `nandy-pricepulse-bronze` first, or the POS loader stops getting files.
 - **The POS loader's role** needs `s3:GetObject` on the bill files, the Redshift Data API on the workgroup, its queue, and `glue:GetTable` and `glue:BatchCreatePartition` on the two Gold tables. Its Redshift user, `IAMR:pricepulse-pos-loader-role`, needs SELECT on the store and product tables and SELECT, INSERT, DELETE on the two POS tables. The Gold files are written by Redshift's own role, named in `REDSHIFT_ROLE_ARN`.
