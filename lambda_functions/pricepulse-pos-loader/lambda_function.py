@@ -136,8 +136,9 @@ def unload(table, columns, days):
     """Rewrites the Gold S3 folder of each day from Redshift. bill_date becomes the folder name, as in the Glue jobs."""
     # shortcut: a day whose only bills all moved to another day keeps its old files; delete that folder by hand if it happens
     dates = ", ".join(f"''{d}''" for d in days)
+    # PARALLEL OFF: otherwise Redshift writes one tiny file per row
     return (f"UNLOAD ('SELECT {columns} FROM gold.{table} WHERE bill_date IN ({dates})') TO 's3://{GOLD_BUCKET}/pricepulse/gold/{table}/' "
-            f"IAM_ROLE '{REDSHIFT_ROLE_ARN}' FORMAT PARQUET PARTITION BY (bill_date) CLEANPATH")
+            f"IAM_ROLE '{REDSHIFT_ROLE_ARN}' FORMAT PARQUET PARTITION BY (bill_date) CLEANPATH PARALLEL OFF")
 
 
 def add_partitions(table, days):

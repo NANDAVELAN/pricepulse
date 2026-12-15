@@ -72,7 +72,7 @@ class FakeAws:
     def unload(self, sql):
         """What Redshift does for PARTITION BY (bill_date) CLEANPATH: replaces the folder of each day in the result."""
         select, path = re.fullmatch(
-            r"UNLOAD \('(.+)'\) TO '(.+/)' IAM_ROLE 'test-role' FORMAT PARQUET PARTITION BY \(bill_date\) CLEANPATH", sql).groups()
+            r"UNLOAD \('(.+)'\) TO '(.+/)' IAM_ROLE 'test-role' FORMAT PARQUET PARTITION BY \(bill_date\) CLEANPATH PARALLEL OFF", sql).groups()
         rows = self.db.execute(select.replace("''", "'"))
         names, days = [c[0] for c in rows.description], {}
         for values in rows:

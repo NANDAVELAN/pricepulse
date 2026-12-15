@@ -169,11 +169,11 @@ VALUES ('3f2a…-1', 'PRD000003', 203, 2, 8, …);
 
 UNLOAD ('SELECT … FROM gold.gold_fact_pos_bills WHERE bill_date IN (''2026-12-15'')')
 TO 's3://nandy-pricepulse-gold/pricepulse/gold/gold_fact_pos_bills/'
-IAM_ROLE '…' FORMAT PARQUET PARTITION BY (bill_date) CLEANPATH;        -- and the same for the lines table</code></pre>
+IAM_ROLE '…' FORMAT PARQUET PARTITION BY (bill_date) CLEANPATH PARALLEL OFF;   -- and the same for the lines table</code></pre>
 <table><tr><th>Statement</th><th>Why it is there</th></tr>
 <tr><td><code>LOCK</code></td><td>Two loads at once could add a bill twice. The second one waits for the first</td></tr>
 <tr><td><code>DELETE</code>, then <code>INSERT</code></td><td>Redshift does not stop duplicate rows by itself. Removing the old copy first means a bill sent twice still counts once</td></tr>
-<tr><td><code>UNLOAD</code></td><td>Redshift writes that whole day to Gold S3 as Parquet. <code>CLEANPATH</code> removes that day's old files first</td></tr></table>
+<tr><td><code>UNLOAD</code></td><td>Redshift writes that whole day to Gold S3 as Parquet. <code>CLEANPATH</code> removes that day's old files first. <code>PARALLEL OFF</code> avoids one tiny file per row</td></tr></table>
 
 <h3>4. Wait for the answer</h3>
 <p>The Data API replies at once with an ID, before the SQL has finished. The Lambda asks about that ID every half second.</p>
