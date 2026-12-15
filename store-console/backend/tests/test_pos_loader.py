@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import re
 import sqlite3
 from pathlib import Path
 from urllib.parse import quote_plus
@@ -32,10 +33,11 @@ def bill(event_id=E1, products=("P0001", "P0002"), **changes):
 
 
 class FakeAws:
-    """S3 and the Redshift Data API in one object, with only the calls the loader makes."""
+    """S3, the Redshift Data API and the Glue catalog in one object, with only the calls the loader makes."""
 
     def __init__(self):
         self.files, self.writes, self.fail_write, self.results = {}, [], False, {}
+        self.gold, self.partitions = {}, {}  # {folder: rows} and {(table, day): location}
         self.db = sqlite3.connect(":memory:", isolation_level=None)
         self.db.executescript(f"""
             ATTACH ':memory:' AS gold;
@@ -61,9 +63,41 @@ class FakeAws:
         self.writes.append(Sqls)
         if not self.fail_write:
             for sql in Sqls:
-                if not sql.startswith("LOCK "):  # SQLite has no LOCK
+                if sql.startswith("UNLOAD "):
+                    self.unload(sql)
+                elif not sql.startswith("LOCK "):  # SQLite has no LOCK
                     self.db.execute(sql)
         return {"Id": "write"}
+
+    def unload(self, sql):
+        """What Redshift does for PARTITION BY (bill_date) CLEANPATH: replaces the folder of each day in the result."""
+        select, path = re.fullmatch(
+            r"UNLOAD \('(.+)'\) TO '(.+/)' IAM_ROLE 'test-role' FORMAT PARQUET PARTITION BY \(bill_date\) CLEANPATH", sql).groups()
+        rows = self.db.execute(select.replace("''", "'"))
+        names, days = [c[0] for c in rows.description], {}
+        for values in rows:
+            row = dict(zip(names, values))
+            days.setdefault(f"{path}bill_date={row.pop('bill_date')}/", []).append(row)
+        self.gold.update(days)
+
+    def get_table(self, DatabaseName, Name):
+        assert DatabaseName == "pricepulse_gold"
+        return {"Table": {"StorageDescriptor": {"Location": f"s3://gold-bucket/pricepulse/gold/{Name}/", "Columns": ["from the table"]}}}
+
+    def batch_create_partition(self, DatabaseName, TableName, PartitionInputList):
+        errors = []
+        for part in PartitionInputList:
+            day = part["Values"][0]
+            assert part["StorageDescriptor"]["Columns"] == ["from the table"]
+            if day == self.bad_partition:
+                errors.append({"PartitionValues": [day], "ErrorDetail": {"ErrorCode": "InternalServiceException"}})
+            elif (TableName, day) in self.partitions:
+                errors.append({"PartitionValues": [day], "ErrorDetail": {"ErrorCode": "AlreadyExistsException"}})
+            else:
+                self.partitions[TableName, day] = part["StorageDescriptor"]["Location"]
+        return {"Errors": errors}
+
+    bad_partition = None
 
     def describe_statement(self, Id):
         return {"Status": "FAILED", "Error": "boom"} if Id == "write" and self.fail_write else {"Status": "FINISHED"}
@@ -92,6 +126,8 @@ def aws():
 def load(aws, monkeypatch):
     for name in ("BRONZE_BUCKET", "REDSHIFT_WORKGROUP", "REDSHIFT_DATABASE"):
         monkeypatch.setenv(name, "bronze")
+    monkeypatch.setenv("GOLD_BUCKET", "gold-bucket")
+    monkeypatch.setenv("REDSHIFT_ROLE_ARN", "test-role")
     monkeypatch.setattr(boto3, "client", lambda name, **_: aws)
     spec = importlib.util.spec_from_file_location("pos_loader_lambda", LAMBDA)
     module = importlib.util.module_from_spec(spec)
@@ -179,3 +215,36 @@ def test_large_batch_stays_inside_the_data_api_limits(aws, load):
     assert len(aws.rows("gold_fact_pos_bills")) == 1000
     assert len(aws.writes) == 1  # one transaction
     assert len(aws.writes[0]) <= 40 and max(map(len, aws.writes[0])) < 100_000
+
+
+GOLD = "s3://gold-bucket/pricepulse/gold/"
+
+
+def test_gold_s3_gets_the_whole_day(aws, load):
+    load(aws.message("m1", bill(E1)))
+    load(aws.message("m2", bill(E2)))  # the second load must keep the first bill in the day's folder
+
+    day = "bill_date=2026-12-15/"
+    bills, lines = aws.gold[f"{GOLD}gold_fact_pos_bills/{day}"], aws.gold[f"{GOLD}gold_fact_pos_bill_lines/{day}"]
+    assert sorted(b["event_id"] for b in bills) == [E1, E2]
+    assert len(lines) == 4
+    assert list(bills[0]) == BILL_COLS.split(", ")[:-1]  # bill_date is the folder name, not a column in the file
+    assert list(lines[0]) == LINE_COLS.split(", ")[:-1]
+    assert aws.partitions == {  # added once, then already there
+        ("gold_fact_pos_bills", "2026-12-15"): f"{GOLD}gold_fact_pos_bills/{day}",
+        ("gold_fact_pos_bill_lines", "2026-12-15"): f"{GOLD}gold_fact_pos_bill_lines/{day}",
+    }
+
+
+def test_bill_resent_on_another_day_leaves_the_old_gold_folder(aws, load):
+    load(aws.message("m1", bill(E1), bill(E2)))
+    load(aws.message("m2", bill(E1, event_ts="2026-12-15T20:00:00Z")))
+    folder = f"{GOLD}gold_fact_pos_bills/bill_date=2026-12-"
+    assert [b["event_id"] for b in aws.gold[f"{folder}15/"]] == [E2]
+    assert [b["event_id"] for b in aws.gold[f"{folder}16/"]] == [E1]
+
+
+def test_catalog_error_is_retried(aws, load):
+    aws.bad_partition = "2026-12-15"
+    with pytest.raises(RuntimeError, match="InternalServiceException"):
+        load(aws.message("m1", bill()))

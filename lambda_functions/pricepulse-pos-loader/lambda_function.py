@@ -11,10 +11,13 @@ import boto3
 
 s3 = boto3.client("s3")
 redshift = boto3.client("redshift-data")
+glue = boto3.client("glue")
 
 BUCKET = os.environ["BRONZE_BUCKET"]
 WORKGROUP = os.environ["REDSHIFT_WORKGROUP"]
 DATABASE = os.environ["REDSHIFT_DATABASE"]
+GOLD_BUCKET = os.environ["GOLD_BUCKET"]
+REDSHIFT_ROLE_ARN = os.environ["REDSHIFT_ROLE_ARN"]  # the role Redshift itself uses to write the Gold files
 
 PREFIX = "pricepulse/streaming/pos_bills/"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -113,21 +116,44 @@ def wait_for(statement_id):
         time.sleep(0.5)
 
 
+def query(sql):
+    sid = redshift.execute_statement(WorkgroupName=WORKGROUP, Database=DATABASE, Sql=sql)["Id"]
+    wait_for(sid)
+    # shortcut: reads one result page, which holds thousands of rows; a missing ID fails the message, so add paging if that happens
+    return [[next(iter(cell.values())) for cell in row] for row in redshift.get_statement_result(Id=sid)["Records"]]
+
+
 def read_keys(dimension, name):
     """{id: warehouse key} for one dimension table."""
-    sid = redshift.execute_statement(
-        WorkgroupName=WORKGROUP, Database=DATABASE, Sql=f"SELECT {name}_id, {name}_sk FROM gold.{dimension}")["Id"]
-    wait_for(sid)
-    # shortcut: reads one result page, which holds thousands of IDs; a missing ID fails the message, so add paging if that happens
-    return {row[0]["stringValue"]: row[1]["longValue"] for row in redshift.get_statement_result(Id=sid)["Records"]}
+    return dict(query(f"SELECT {name}_id, {name}_sk FROM gold.{dimension}"))
 
 
 def chunks(rows):
     return [", ".join(rows[i:i + ROWS_PER_STATEMENT]) for i in range(0, len(rows), ROWS_PER_STATEMENT)]
 
 
+def unload(table, columns, days):
+    """Rewrites the Gold S3 folder of each day from Redshift. bill_date becomes the folder name, as in the Glue jobs."""
+    # shortcut: a day whose only bills all moved to another day keeps its old files; delete that folder by hand if it happens
+    dates = ", ".join(f"''{d}''" for d in days)
+    return (f"UNLOAD ('SELECT {columns} FROM gold.{table} WHERE bill_date IN ({dates})') TO 's3://{GOLD_BUCKET}/pricepulse/gold/{table}/' "
+            f"IAM_ROLE '{REDSHIFT_ROLE_ARN}' FORMAT PARQUET PARTITION BY (bill_date) CLEANPATH")
+
+
+def add_partitions(table, days):
+    """Tells the Glue catalog about new day folders, so Athena can see them."""
+    storage = glue.get_table(DatabaseName="pricepulse_gold", Name=table)["Table"]["StorageDescriptor"]
+    errors = glue.batch_create_partition(DatabaseName="pricepulse_gold", TableName=table, PartitionInputList=[
+        {"Values": [d], "StorageDescriptor": {**storage, "Location": f"s3://{GOLD_BUCKET}/pricepulse/gold/{table}/bill_date={d}/"}}
+        for d in days
+    ]).get("Errors", [])
+    errors = [e for e in errors if e["ErrorDetail"]["ErrorCode"] != "AlreadyExistsException"]
+    if errors:
+        raise RuntimeError(f"Glue catalog: {errors}")
+
+
 def write_bills(bills, stores, products):
-    """Replaces these bills and their lines in one transaction, so a repeated bill never counts twice."""
+    """Replaces these bills and their lines in Redshift and Gold S3 in one transaction, so a repeated bill never counts twice."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     bill_rows, line_rows = [], []
     for b in bills:
@@ -142,17 +168,24 @@ def write_bills(bills, stores, products):
             for x in b["lines"]
         ]
     ids = chunks([f"'{b['event_id']}'" for b in bills])
+    # A resent bill can move to a new day, so the day it leaves is rewritten too
+    old_days = {d for i in ids for (d,) in query(f"SELECT DISTINCT bill_date FROM gold.gold_fact_pos_bills WHERE event_id IN ({i})")}
+    days = sorted(old_days | {b["bill_date"] for b in bills})
     wait_for(redshift.batch_execute_statement(WorkgroupName=WORKGROUP, Database=DATABASE, Sqls=[
-        "LOCK gold.gold_fact_pos_bills",  # two loads of the same bill at once would both find nothing to delete
+        "LOCK gold.gold_fact_pos_bills",  # one load at a time: two at once could add a bill twice or mix up a day's Gold files
         *(f"DELETE FROM gold.gold_fact_pos_bill_lines WHERE event_id IN ({i})" for i in ids),
         *(f"DELETE FROM gold.gold_fact_pos_bills WHERE event_id IN ({i})" for i in ids),
         *(f"INSERT INTO gold.gold_fact_pos_bills ({BILL_COLUMNS}) VALUES {r}" for r in chunks(bill_rows)),
         *(f"INSERT INTO gold.gold_fact_pos_bill_lines ({LINE_COLUMNS}) VALUES {r}" for r in chunks(line_rows)),
+        unload("gold_fact_pos_bills", BILL_COLUMNS, days),
+        unload("gold_fact_pos_bill_lines", LINE_COLUMNS, days),
     ])["Id"])
+    for table in ("gold_fact_pos_bills", "gold_fact_pos_bill_lines"):
+        add_partitions(table, days)
 
 
 def lambda_handler(event, context):
-    """Loads new POS bill files from S3 into Redshift.
+    """Loads new POS bill files from Bronze S3 into Redshift and Gold S3.
 
     Firehose saves a file, S3 tells the SQS queue pricepulse-pos-load-q, and SQS starts this function with up to 10
     messages. A message with a bad bill is returned as failed, so only that one is tried again; after 3 tries SQS moves

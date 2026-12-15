@@ -123,8 +123,7 @@ ol{margin:.5rem 0 .5rem 1.4rem} li{margin:.3rem 0}
 <h2>What is ready</h2>
 <table><tr><th>Part</th><th>Status on 15 Dec 2026</th></tr>
 <tr><td>Bill button → Firehose → Bronze S3</td><td>Working in AWS</td></tr>
-<tr><td>Loader Lambda, Redshift part</td><td>Code written and tested on the PC with a fake AWS. Not deployed yet</td></tr>
-<tr><td>Loader Lambda, Gold S3 part</td><td>Not written. The suggested method is Redshift <code>UNLOAD</code>; still to be decided</td></tr>
+<tr><td>Loader Lambda, for Redshift and Gold S3</td><td>Code written and tested on the PC with a fake AWS. Not deployed yet</td></tr>
 <tr><td>Queues, role, S3 notification, alarm</td><td>Not created yet</td></tr>
 <tr><td>Glue job <code>pricepulse-pos-stream-to-redshift</code></td><td>The loader in use until the new route passes its test</td></tr></table>
 
@@ -137,10 +136,10 @@ ol{margin:.5rem 0 .5rem 1.4rem} li{margin:.3rem 0}
 <p>S3 sends a message to <code>pricepulse-pos-load-q</code> for each new <code>.json</code> file in that folder. The queue keeps the message until the load succeeds.</p></section>
 <section class="step"><div class="step-head"><span class="num">04</span><h3>The Lambda checks the bills</h3></div>
 <p>The queue starts <code>pricepulse-pos-loader</code> with up to 10 messages. It checks every ID, number and date. It also looks up each store and product in Redshift, and an unknown one is an error, so no bill goes missing quietly.</p></section>
-<section class="step"><div class="step-head"><span class="num">05</span><h3>Redshift is updated in one transaction</h3></div>
-<p>The Lambda deletes any earlier copy of the same <code>event_id</code>, then inserts the bill and its lines into <code>gold_fact_pos_bills</code> and <code>gold_fact_pos_bill_lines</code>. All of it happens, or none of it. The same bill sent twice still counts once.</p></section>
-<section class="step"><div class="step-head"><span class="num">06</span><h3>Gold S3 gets the same data (planned)</h3></div>
-<p>For each day that changed, the Gold files of that day are written again from Redshift as Parquet, under <code>bill_date=YYYY-MM-DD/</code>. Copying from Redshift keeps both places equal. With <code>UNLOAD</code>, Redshift writes the files itself and the Lambda needs no extra libraries.</p></section>
+<section class="step"><div class="step-head"><span class="num">05</span><h3>Redshift is updated</h3></div>
+<p>The Lambda deletes any earlier copy of the same <code>event_id</code>, then inserts the bill and its lines into <code>gold_fact_pos_bills</code> and <code>gold_fact_pos_bill_lines</code>. The same bill sent twice still counts once.</p></section>
+<section class="step"><div class="step-head"><span class="num">06</span><h3>Gold S3 gets the same data, in the same transaction</h3></div>
+<p>For each day that changed, the Gold files of that day are written again from Redshift as Parquet, under <code>bill_date=YYYY-MM-DD/</code>. Copying from Redshift keeps both places equal. Redshift writes the files itself with <code>UNLOAD</code>, so the Lambda needs no extra libraries. If this step fails, the Redshift change is undone and the whole load is tried again.</p></section>
 
 <h2>When something goes wrong</h2>
 <table><tr><th>Case</th><th>What happens</th></tr>
