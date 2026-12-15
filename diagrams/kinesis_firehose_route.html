@@ -31,6 +31,7 @@ pre code{background:none;padding:0;font-size:.78rem;line-height:1.5}
 .note{border-left:3px solid var(--accent);background:rgba(191,69,32,.06);padding:.6rem .9rem;border-radius:0 6px 6px 0;font-size:.9rem}
 ol{margin:.5rem 0 .5rem 1.4rem} li{margin:.3rem 0}
 .src{font-size:.8rem;color:var(--muted)} .src a{color:#2e5aa8}
+h2+p+h3,pre+h3,table+h3,p+h3{margin-top:1.6rem}
 </style></head><body><div class="frame">
 <p class="eyebrow">PricePulse · POS bills · updated 15 Dec 2026</p>
 <h1>From the Bill button to Redshift and Gold, without a nightly job</h1>
@@ -140,6 +141,52 @@ ol{margin:.5rem 0 .5rem 1.4rem} li{margin:.3rem 0}
 <p>The Lambda deletes any earlier copy of the same <code>event_id</code>, then inserts the bill and its lines into <code>gold_fact_pos_bills</code> and <code>gold_fact_pos_bill_lines</code>. The same bill sent twice still counts once.</p></section>
 <section class="step"><div class="step-head"><span class="num">06</span><h3>Gold S3 gets the same data, in the same transaction</h3></div>
 <p>For each day that changed, the Gold files of that day are written again from Redshift as Parquet, under <code>bill_date=YYYY-MM-DD/</code>. Copying from Redshift keeps both places equal. Redshift writes the files itself with <code>UNLOAD</code>, so the Lambda needs no extra libraries. If this step fails, the Redshift change is undone and the whole load is tried again.</p></section>
+
+<h2>How the Lambda writes to Redshift</h2>
+<p>The Lambda does not open a database connection, and no password is stored anywhere. It builds SQL text and gives it to the <b>Redshift Data API</b>, an AWS service that runs the SQL for it. The Lambda's IAM role is its login. The examples below are shortened, for one bill of 2 packets.</p>
+
+<h3>1. Read the file</h3>
+<p>The S3 message holds only the file name, so the Lambda opens the file and reads one bill per line. Every value is checked here, because it will become part of SQL text. Anything unexpected, such as a quote mark in an ID, stops that file.</p>
+<pre><code>{"event_id": "3f2a…", "store_id": "ST0001", "event_ts": "2026-12-15T05:30:00Z", "total_amt": 189.0,
+ "lines": [{"line_item_seq": 1, "product_id": "PRD000003", "qty": 2, "inventory_effect": {"new_stock_qty": 8}, …}], …}</code></pre>
+
+<h3>2. Look up the warehouse keys</h3>
+<p>The bill says <code>ST0001</code> and <code>PRD000003</code>. The fact tables also store a number for each, called a surrogate key (<code>store_sk</code>, <code>product_sk</code>), which joins them to the store and product tables. The Lambda reads those numbers first.</p>
+<pre><code>SELECT store_id, store_sk FROM gold.gold_dim_stores;
+SELECT product_id, product_sk FROM gold.gold_dim_products;</code></pre>
+
+<h3>3. Send all the changes as one package</h3>
+<p>Python fills the values into these statements and sends them together with <code>batch_execute_statement</code>. Redshift runs them in order as <b>one transaction</b>: if any statement fails, all the table changes are undone.</p>
+<pre><code>LOCK gold.gold_fact_pos_bills;                                        -- one load at a time
+
+DELETE FROM gold.gold_fact_pos_bill_lines WHERE event_id IN ('3f2a…');  -- remove an earlier copy, if there is one
+DELETE FROM gold.gold_fact_pos_bills      WHERE event_id IN ('3f2a…');
+
+INSERT INTO gold.gold_fact_pos_bills      (event_id, store_id, store_sk, total_amt, bill_date, …)
+VALUES ('3f2a…', 'ST0001', 101, 189.0, '2026-12-15', …);
+INSERT INTO gold.gold_fact_pos_bill_lines (bill_line_id, product_id, product_sk, qty, stock_after_sale, …)
+VALUES ('3f2a…-1', 'PRD000003', 203, 2, 8, …);
+
+UNLOAD ('SELECT … FROM gold.gold_fact_pos_bills WHERE bill_date IN (''2026-12-15'')')
+TO 's3://nandy-pricepulse-gold/pricepulse/gold/gold_fact_pos_bills/'
+IAM_ROLE '…' FORMAT PARQUET PARTITION BY (bill_date) CLEANPATH;        -- and the same for the lines table</code></pre>
+<table><tr><th>Statement</th><th>Why it is there</th></tr>
+<tr><td><code>LOCK</code></td><td>Two loads at once could add a bill twice. The second one waits for the first</td></tr>
+<tr><td><code>DELETE</code>, then <code>INSERT</code></td><td>Redshift does not stop duplicate rows by itself. Removing the old copy first means a bill sent twice still counts once</td></tr>
+<tr><td><code>UNLOAD</code></td><td>Redshift writes that whole day to Gold S3 as Parquet. <code>CLEANPATH</code> removes that day's old files first</td></tr></table>
+
+<h3>4. Wait for the answer</h3>
+<p>The Data API replies at once with an ID, before the SQL has finished. The Lambda asks about that ID every half second.</p>
+<pre><code>sid = redshift.batch_execute_statement(WorkgroupName="pricepulse-wg", Database="pricepulse_dw", Sqls=[…])["Id"]
+
+while True:
+    d = redshift.describe_statement(Id=sid)
+    if d["Status"] == "FINISHED":
+        return
+    if d["Status"] in ("FAILED", "ABORTED"):
+        raise RuntimeError(d["Error"])      # SQS gives the message again later
+    time.sleep(0.5)</code></pre>
+<p>After <code>FINISHED</code>, the Lambda adds the day to the Glue catalog, so Athena can find the new Gold folder. SQS then deletes the message, and the load is done.</p>
 
 <h2>When something goes wrong</h2>
 <table><tr><th>Case</th><th>What happens</th></tr>
