@@ -84,7 +84,57 @@ class AwsStoreService:
 
     def __init__(self) -> None:
         self.db = RedshiftDataClient()
-        self.schema = settings.redshift_schema
+        self.schema = sc = settings.redshift_schema
+        # Bills from this console stay in their own tables, because the batch job replaces the others on every run
+        self.orders = f"""(
+                SELECT order_id, store_sk, order_date, order_timestamp, order_status, total_amount
+                FROM {sc}.gold_fact_orders
+                UNION ALL
+                SELECT invoice_id, store_sk, bill_date, event_ts, 'COMPLETED', total_amt
+                FROM {sc}.gold_fact_pos_bills
+            )"""
+        self.sales = f"""(
+                SELECT order_id, store_sk, product_sk, quantity, line_amount
+                FROM {sc}.gold_fact_sales
+                UNION ALL
+                SELECT invoice_id, store_sk, product_sk, qty, line_taxable_amt  -- line_amount has no GST either
+                FROM {sc}.gold_fact_pos_bill_lines
+            )"""
+        self.payments = f"""(
+                SELECT order_id, store_sk, payment_method, payment_timestamp
+                FROM {sc}.gold_fact_payments
+                UNION ALL
+                SELECT invoice_id, store_sk, payment_mode, event_ts
+                FROM {sc}.gold_fact_pos_bills
+            )"""
+        # The newest stock count, less what was billed after it
+        self.latest_inv = f"""latest_inv AS (
+                SELECT
+                    i.product_sk,
+                    GREATEST(0, i.stock_qty - COALESCE(SUM(b.qty), 0)) AS stock_qty,
+                    i.reorder_point
+                FROM (
+                    SELECT
+                        product_sk,
+                        snapshot_timestamp,
+                        COALESCE(stock_quantity, on_hand_qty, 0) AS stock_qty,
+                        COALESCE(reorder_point, 10) AS reorder_point,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY product_sk
+                            ORDER BY snapshot_date DESC, snapshot_timestamp DESC
+                        ) AS rn
+                    FROM {sc}.gold_fact_inventory
+                    WHERE store_sk = :store_sk
+                ) i
+                LEFT JOIN (
+                    SELECT l.product_sk, l.qty, pb.event_ts
+                    FROM {sc}.gold_fact_pos_bill_lines l
+                    JOIN {sc}.gold_fact_pos_bills pb ON pb.event_id = l.event_id
+                    WHERE pb.store_sk = :store_sk
+                ) b ON b.product_sk = i.product_sk AND b.event_ts > i.snapshot_timestamp
+                WHERE i.rn = 1
+                GROUP BY i.product_sk, i.stock_qty, i.reorder_point
+            )"""
         has_hf = bool(settings.effective_hf_api_key)
         has_or = bool(settings.openrouter_api_key.strip())
         self.llm_connected = has_hf or has_or
@@ -155,7 +205,7 @@ class AwsStoreService:
         sql_kpis = f"""
             WITH mx AS (
                 SELECT MAX(order_date) AS max_dt
-                FROM {sc}.gold_fact_orders
+                FROM {self.orders} o
                 WHERE store_sk = :store_sk AND order_status = 'COMPLETED'
             ),
             ord_agg AS (
@@ -163,7 +213,7 @@ class AwsStoreService:
                     CASE WHEN o.order_date = mx.max_dt THEN 'cur' ELSE 'prev' END AS bucket,
                     COUNT(DISTINCT o.order_id) AS bills_cnt,
                     COALESCE(SUM(o.total_amount), 0) AS rev
-                FROM {sc}.gold_fact_orders o
+                FROM {self.orders} o
                 CROSS JOIN mx
                 WHERE o.store_sk = :store_sk
                   AND o.order_status = 'COMPLETED'
@@ -174,8 +224,8 @@ class AwsStoreService:
                 SELECT
                     CASE WHEN o.order_date = mx.max_dt THEN 'cur' ELSE 'prev' END AS bucket,
                     COALESCE(SUM(s.quantity), 0) AS units_cnt
-                FROM {sc}.gold_fact_sales s
-                JOIN {sc}.gold_fact_orders o ON o.order_id = s.order_id
+                FROM {self.sales} s
+                JOIN {self.orders} o ON o.order_id = s.order_id
                 CROSS JOIN mx
                 WHERE o.store_sk = :store_sk
                   AND o.order_status = 'COMPLETED'
@@ -201,14 +251,14 @@ class AwsStoreService:
         sql_hourly = f"""
             WITH mx AS (
                 SELECT MAX(order_date) AS max_dt
-                FROM {sc}.gold_fact_orders
+                FROM {self.orders} o
                 WHERE store_sk = :store_sk AND order_status = 'COMPLETED'
             )
             SELECT
                 LEAST(22, GREATEST(8, CAST(EXTRACT(HOUR FROM DATEADD(minute, 330, o.order_timestamp)) AS INT))) AS hr_bucket,
                 CASE WHEN o.order_date = mx.max_dt THEN 'cur' ELSE 'prev' END AS bucket,
                 COALESCE(SUM(o.total_amount), 0) AS rev
-            FROM {sc}.gold_fact_orders o
+            FROM {self.orders} o
             CROSS JOIN mx
             WHERE o.store_sk = :store_sk
               AND o.order_status = 'COMPLETED'
@@ -219,14 +269,14 @@ class AwsStoreService:
         sql_cats = f"""
             WITH mx AS (
                 SELECT MAX(order_date) AS max_dt
-                FROM {sc}.gold_fact_orders
+                FROM {self.orders} o
                 WHERE store_sk = :store_sk AND order_status = 'COMPLETED'
             )
             SELECT
                 COALESCE(p.category, 'Other') AS category,
                 COALESCE(SUM(s.line_amount), 0) AS rev
-            FROM {sc}.gold_fact_sales s
-            JOIN {sc}.gold_fact_orders o ON o.order_id = s.order_id
+            FROM {self.sales} s
+            JOIN {self.orders} o ON o.order_id = s.order_id
             JOIN {sc}.gold_dim_products p ON p.product_sk = s.product_sk
             CROSS JOIN mx
             WHERE o.store_sk = :store_sk
@@ -239,7 +289,7 @@ class AwsStoreService:
         sql_top = f"""
             WITH mx AS (
                 SELECT MAX(order_date) AS max_dt
-                FROM {sc}.gold_fact_orders
+                FROM {self.orders} o
                 WHERE store_sk = :store_sk AND order_status = 'COMPLETED'
             )
             SELECT
@@ -249,8 +299,8 @@ class AwsStoreService:
                 COALESCE(p.category, 'Other') AS category,
                 SUM(s.quantity) AS units_sold,
                 SUM(s.line_amount) AS rev
-            FROM {sc}.gold_fact_sales s
-            JOIN {sc}.gold_fact_orders o ON o.order_id = s.order_id
+            FROM {self.sales} s
+            JOIN {self.orders} o ON o.order_id = s.order_id
             JOIN {sc}.gold_dim_products p ON p.product_sk = s.product_sk
             CROSS JOIN mx
             WHERE o.store_sk = :store_sk
@@ -262,18 +312,7 @@ class AwsStoreService:
         """
 
         sql_low = f"""
-            WITH latest_inv AS (
-                SELECT
-                    i.product_sk,
-                    COALESCE(i.stock_quantity, i.on_hand_qty, 0) AS stock_qty,
-                    COALESCE(i.reorder_point, 10) AS reorder_point,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY i.product_sk
-                        ORDER BY i.snapshot_date DESC, i.snapshot_timestamp DESC
-                    ) AS rn
-                FROM {sc}.gold_fact_inventory i
-                WHERE i.store_sk = :store_sk
-            )
+            WITH {self.latest_inv}
             SELECT
                 p.product_id,
                 p.product_name,
@@ -284,14 +323,14 @@ class AwsStoreService:
             FROM latest_inv li
             JOIN {sc}.gold_dim_products p ON p.product_sk = li.product_sk
             LEFT JOIN {sc}.gold_dim_suppliers sup ON sup.supplier_sk = p.supplier_sk
-            WHERE li.rn = 1 AND p.is_active AND li.stock_qty <= li.reorder_point
+            WHERE p.is_active AND li.stock_qty <= li.reorder_point
             ORDER BY CAST(li.stock_qty AS DOUBLE PRECISION) / NULLIF(li.reorder_point, 0) ASC, li.stock_qty ASC
         """
 
         sql_recent = f"""
             WITH ord_lines AS (
                 SELECT order_id, SUM(quantity) AS item_count
-                FROM {sc}.gold_fact_sales
+                FROM {self.sales} s
                 WHERE store_sk = :store_sk
                 GROUP BY 1
             ),
@@ -300,7 +339,7 @@ class AwsStoreService:
                     order_id,
                     payment_method,
                     ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY payment_timestamp DESC) AS rn
-                FROM {sc}.gold_fact_payments
+                FROM {self.payments} p
                 WHERE store_sk = :store_sk
             )
             SELECT
@@ -309,7 +348,7 @@ class AwsStoreService:
                 COALESCE(ol.item_count, 1) AS item_count,
                 COALESCE(pm.payment_method, 'UPI') AS payment_method,
                 o.total_amount
-            FROM {sc}.gold_fact_orders o
+            FROM {self.orders} o
             LEFT JOIN ord_lines ol ON ol.order_id = o.order_id
             LEFT JOIN pay_one pm ON pm.order_id = o.order_id AND pm.rn = 1
             WHERE o.store_sk = :store_sk AND o.order_status = 'COMPLETED'
@@ -461,18 +500,7 @@ class AwsStoreService:
             store_sk, store_info = self._get_store(store_id)
             sc = self.schema
             sql = f"""
-                WITH latest_inv AS (
-                    SELECT
-                        i.product_sk,
-                        COALESCE(i.stock_quantity, i.on_hand_qty, 0) AS stock_qty,
-                        COALESCE(i.reorder_point, 10) AS reorder_point,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY i.product_sk
-                            ORDER BY i.snapshot_date DESC, i.snapshot_timestamp DESC
-                        ) AS rn
-                    FROM {sc}.gold_fact_inventory i
-                    WHERE i.store_sk = :store_sk
-                ),
+                WITH {self.latest_inv},
                 latest_comp AS (
                     SELECT
                         c.product_sk,
@@ -510,7 +538,7 @@ class AwsStoreService:
                 LEFT JOIN {sc}.gold_dim_suppliers sup ON sup.supplier_sk = p.supplier_sk
                 LEFT JOIN latest_comp lc ON lc.product_sk = li.product_sk AND lc.rn = 1
                 LEFT JOIN synced_price sp ON sp.product_sk = li.product_sk AND sp.rn = 1
-                WHERE li.rn = 1 AND p.is_active
+                WHERE p.is_active
                 ORDER BY p.product_name
             """
             rows = self.db.execute_sql(sql, {"store_sk": store_sk})
@@ -610,7 +638,7 @@ class AwsStoreService:
                 detail="Billing is not set up: FIREHOSE_STREAM_NAME is empty in backend/.env.",
             )
 
-        # shortcut: POS sales never reduce gold_fact_inventory, so items can oversell; subtract gold_fact_pos_bill_lines when that matters
+        # shortcut: a bill lowers the stock only after the POS loader runs, so items can oversell between loads; load bills as they arrive when that matters
         self.db.cache.invalidate_prefix(f"inventory:{store_id}:")
         inventory = self.get_inventory(store_id)
         next_invoice_id = self.get_overview(store_id).till_state.next_invoice_id
@@ -672,7 +700,7 @@ class AwsStoreService:
         sql_summary = f"""
             WITH mx AS (
                 SELECT MAX(order_date) AS max_dt
-                FROM {sc}.gold_fact_orders
+                FROM {self.orders} o
                 WHERE store_sk = :store_sk AND order_status = 'COMPLETED'
             ),
             bounds AS (
@@ -688,7 +716,7 @@ class AwsStoreService:
                     CASE WHEN o.order_date >= b.cur_start THEN 'cur' ELSE 'prev' END AS win,
                     COUNT(DISTINCT o.order_id) AS bills_cnt,
                     COALESCE(SUM(o.total_amount), 0) AS rev
-                FROM {sc}.gold_fact_orders o
+                FROM {self.orders} o
                 CROSS JOIN bounds b
                 WHERE o.store_sk = :store_sk
                   AND o.order_status = 'COMPLETED'
@@ -708,14 +736,14 @@ class AwsStoreService:
         sql_bars = f"""
             WITH mx AS (
                 SELECT MAX(order_date) AS max_dt
-                FROM {sc}.gold_fact_orders
+                FROM {self.orders} o
                 WHERE store_sk = :store_sk AND order_status = 'COMPLETED'
             )
             SELECT
                 {order_expr} AS sort_key,
                 {bucket_expr} AS lab,
                 COALESCE(SUM(o.total_amount), 0) AS rev
-            FROM {sc}.gold_fact_orders o
+            FROM {self.orders} o
             CROSS JOIN mx
             WHERE o.store_sk = :store_sk
               AND o.order_status = 'COMPLETED'
@@ -727,7 +755,7 @@ class AwsStoreService:
         sql_products = f"""
             WITH mx AS (
                 SELECT MAX(order_date) AS max_dt
-                FROM {sc}.gold_fact_orders
+                FROM {self.orders} o
                 WHERE store_sk = :store_sk AND order_status = 'COMPLETED'
             )
             SELECT
@@ -737,8 +765,8 @@ class AwsStoreService:
                 COALESCE(p.category, 'Other') AS category,
                 SUM(s.quantity) AS units,
                 COALESCE(SUM(s.line_amount), 0) AS rev
-            FROM {sc}.gold_fact_sales s
-            JOIN {sc}.gold_fact_orders o ON o.order_id = s.order_id
+            FROM {self.sales} s
+            JOIN {self.orders} o ON o.order_id = s.order_id
             JOIN {sc}.gold_dim_products p ON p.product_sk = s.product_sk
             CROSS JOIN mx
             WHERE o.store_sk = :store_sk
@@ -752,7 +780,7 @@ class AwsStoreService:
         sql_cats = f"""
             WITH mx AS (
                 SELECT MAX(order_date) AS max_dt
-                FROM {sc}.gold_fact_orders
+                FROM {self.orders} o
                 WHERE store_sk = :store_sk AND order_status = 'COMPLETED'
             )
             SELECT
@@ -760,8 +788,8 @@ class AwsStoreService:
                 SUM(s.quantity) AS units,
                 COUNT(DISTINCT s.product_sk) AS products_cnt,
                 COALESCE(SUM(s.line_amount), 0) AS rev
-            FROM {sc}.gold_fact_sales s
-            JOIN {sc}.gold_fact_orders o ON o.order_id = s.order_id
+            FROM {self.sales} s
+            JOIN {self.orders} o ON o.order_id = s.order_id
             JOIN {sc}.gold_dim_products p ON p.product_sk = s.product_sk
             CROSS JOIN mx
             WHERE o.store_sk = :store_sk

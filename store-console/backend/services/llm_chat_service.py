@@ -27,11 +27,14 @@ REDSHIFT_SCHEMA_DOC = """Redshift schema `gold` tables in database `pricepulse_d
 - gold.gold_fact_competitor(observation_id VARCHAR, date_sk INT, product_sk BIGINT, store_sk BIGINT, competitor_id VARCHAR, competitor_name VARCHAR, availability VARCHAR, source VARCHAR, competitor_price NUMERIC, observed_at TIMESTAMP, observation_date DATE)
 - gold.gold_fact_price_changes(price_change_id VARCHAR, date_sk INT, product_sk BIGINT, store_sk BIGINT, reason VARCHAR, old_price NUMERIC, new_price NUMERIC, price_delta NUMERIC, effective_timestamp TIMESTAMP, effective_date DATE)
 - gold.gold_fact_returns(return_id VARCHAR, order_id VARCHAR, date_sk INT, customer_sk BIGINT, product_sk BIGINT, store_sk BIGINT, return_status VARCHAR, reason VARCHAR, refund_amount NUMERIC, return_timestamp TIMESTAMP, return_date DATE)
+- gold.gold_fact_pos_bills(event_id VARCHAR, invoice_id VARCHAR, store_id VARCHAR, store_sk BIGINT, date_sk INT, event_ts TIMESTAMP, payment_mode VARCHAR, payment_status VARCHAR, line_count INT, item_count INT, subtotal_amt NUMERIC, discount_amt NUMERIC, taxable_amt NUMERIC, gst_amt NUMERIC, total_amt NUMERIC, bill_date DATE)
+- gold.gold_fact_pos_bill_lines(bill_line_id VARCHAR, event_id VARCHAR, invoice_id VARCHAR, store_id VARCHAR, store_sk BIGINT, product_id VARCHAR, product_sk BIGINT, date_sk INT, qty INT, unit_price NUMERIC, unit_cost NUMERIC, line_taxable_amt NUMERIC, line_gst_amt NUMERIC, line_net_amt NUMERIC, bill_date DATE)
 
 Important conventions:
+- Bills made in this console are only in `gold_fact_pos_bills` and `gold_fact_pos_bill_lines`. Sales totals must add them with UNION ALL: `total_amt` matches `gold_fact_orders.total_amount`, and `line_taxable_amt` matches `gold_fact_sales.line_amount`. Stock on hand is the latest snapshot minus `qty` billed after it.
 - Completed revenue orders use `order_status = 'COMPLETED'`.
 - `gold_fact_inventory` and `gold_fact_competitor` contain historical snapshots; use `ROW_NUMBER() OVER (PARTITION BY product_sk ORDER BY snapshot_date DESC, snapshot_timestamp DESC)` (or `observation_date DESC, observed_at DESC`) to get the latest state per product for a store.
-- Always anchor date filters relative to `MAX(order_date)` for the store rather than `CURRENT_DATE`.
+- Always anchor date filters relative to the store's latest `order_date` or `bill_date` rather than `CURRENT_DATE`.
 - `gold_fact_returns.product_sk` is NULL when the order had several products, because the source does not say which one came back. Say so when ranking returned products.
 - The current selling price in a store is the latest `gold_fact_price_changes.new_price` whose `price_change_id` starts with SYNC- or UNDO-; if there is none, it is `gold_dim_products.list_price`.
 - Always filter queries to the active store (`store_sk = ...`) unless the user explicitly asks to compare across stores."""

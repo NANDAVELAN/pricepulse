@@ -122,7 +122,7 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 - **Unknown returned products stay empty.** The source names only the order, so `gold_fact_returns.product_sk` is filled only for single-product orders.
 - **Batch jobs replace whole tables** (`static` overwrite). The POS loader must stay `dynamic`, because it writes only the days it touched.
 - **Invoice suffix**, such as `INV-S001-000124-9F3A1C`. The number comes from counting `gold_fact_orders`, which POS bills never enter, so it does not advance. The suffix keeps each invoice unique.
-- **Separate POS tables.** Bills go to `gold_fact_pos_bills` and `gold_fact_pos_bill_lines`, not the batch fact tables.
+- **Separate POS tables.** Bills go to `gold_fact_pos_bills` and `gold_fact_pos_bill_lines`, not the batch fact tables, because a batch run replaces those. `AwsStoreService` adds both together for sales, and subtracts bills made after the latest stock count from the stock.
 
 ## Gotchas
 
@@ -143,7 +143,7 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 ## Open work
 
 1. Enable the 15-minute schedule if the loader should run by itself.
-2. Include POS bills in the console's sales and stock figures.
+2. Load POS bills as they arrive, so sales and stock are up to date without running the Glue job.
 3. Add automated tests for the Glue scripts.
 
 ## Rules for changes

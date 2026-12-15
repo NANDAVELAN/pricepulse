@@ -290,6 +290,20 @@ def test_aws_inventory_and_low_stock_skip_inactive_products(aws_fake):
     assert all("p.is_active" in q for q in stock_queries)
 
 
+def test_aws_screens_include_pos_bills(aws_fake):
+    for path in ("overview", "inventory", "sales"):
+        assert client.get(f"/api/stores/S001/{path}").status_code == 200
+    queries = [q for q in aws_fake.redshift.queries if "gold_fact_orders" in q or "gold_fact_inventory" in q]
+    assert len(queries) == 11
+    assert all("gold_fact_pos_bill" in q for q in queries)
+    assert all("b.event_ts > i.snapshot_timestamp" in q for q in queries if "latest_inv" in q)
+
+    # The bill count behind invoice numbers must not move, or a retried bill would get a second invoice number
+    (kpis,) = [q for q in queries if "AS total_orders" in q]
+    seq = kpis[kpis.index("COUNT(*) AS total_orders"):]
+    assert "gold_fact_pos_bills" not in seq
+
+
 def test_aws_sales_counts_every_product_sold(aws_fake):
     kpis = client.get("/api/stores/S001/sales").json()["kpis"]
     assert kpis["products_sold_count"] == 51

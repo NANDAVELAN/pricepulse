@@ -212,6 +212,6 @@ The source CSVs are not in the repo.
 
 ## Known limits
 
-- POS bills load into their own Redshift tables. The console's sales and stock figures do not include them yet, so an item can be oversold.
+- A new bill reaches the sales and stock figures only after the POS Glue job runs. Until then an item can be oversold.
 - The local console has no login, so keep it on your own machine. The hosted one needs a Cognito login, and every user can do everything in it.
 
