@@ -107,11 +107,11 @@ export default function App() {
     load("inventory", () => api.getInventory(activeStoreId), setInventory);
   }, [activeStoreId, reloadKey, load]);
 
-  // Load sales whenever store or period changes (or when switching to sales)
+  // Load sales whenever store or period changes or a bill completes
   useEffect(() => {
     if (!activeStoreId) return;
     load("sales", () => api.getSales(activeStoreId, period), setSales);
-  }, [activeStoreId, period, load]);
+  }, [activeStoreId, period, reloadKey, load]);
 
   const loadPriceSync = useCallback(
     () => load("priceSync", () => api.getPriceSync(activeStoreId), setPriceSync),
@@ -153,6 +153,8 @@ export default function App() {
   function handleBillCompleted(res) {
     setReceiptEvent(res.event);
     setReloadKey((k) => k + 1);
+    // In AWS mode the bill reaches Redshift after about 75 seconds, so load the screens again then
+    if (sourceMeta?.mode === "aws") setTimeout(() => setReloadKey((k) => k + 1), 90_000);
   }
 
   const currentStore =

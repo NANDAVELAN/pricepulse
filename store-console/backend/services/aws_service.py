@@ -638,7 +638,7 @@ class AwsStoreService:
                 detail="Billing is not set up: FIREHOSE_STREAM_NAME is empty in backend/.env.",
             )
 
-        # shortcut: a bill lowers the stock only after the POS loader runs, so items can oversell between loads; load bills as they arrive when that matters
+        # shortcut: a bill lowers the stock only after the loader Lambda runs, 1 to 2 minutes later, so the last items can oversell; reserve stock at checkout if that matters
         self.db.cache.invalidate_prefix(f"inventory:{store_id}:")
         inventory = self.get_inventory(store_id)
         next_invoice_id = self.get_overview(store_id).till_state.next_invoice_id
