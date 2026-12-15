@@ -139,8 +139,8 @@ h2+p+h3,pre+h3,table+h3,p+h3{margin-top:1.6rem}
 <p>The queue starts <code>pricepulse-pos-loader</code> with up to 10 messages. It checks every ID, number and date. It also looks up each store and product in Redshift, and an unknown one is an error, so no bill goes missing quietly.</p></section>
 <section class="step"><div class="step-head"><span class="num">05</span><h3>Redshift is updated</h3></div>
 <p>The Lambda deletes any earlier copy of the same <code>event_id</code>, then inserts the bill and its lines into <code>gold_fact_pos_bills</code> and <code>gold_fact_pos_bill_lines</code>. The same bill sent twice still counts once.</p></section>
-<section class="step"><div class="step-head"><span class="num">06</span><h3>Gold S3 gets the same data, in the same transaction</h3></div>
-<p>For each day that changed, the Gold files of that day are written again from Redshift as Parquet, under <code>bill_date=YYYY-MM-DD/</code>. Copying from Redshift keeps both places equal. Redshift writes the files itself with <code>UNLOAD</code>, so the Lambda needs no extra libraries. If this step fails, the Redshift change is undone and the whole load is tried again.</p></section>
+<section class="step"><div class="step-head"><span class="num">06</span><h3>Gold S3 gets the same data</h3></div>
+<p>For each day that changed, the Gold files of that day are written again from Redshift as Parquet, under <code>bill_date=YYYY-MM-DD/</code>. Copying from Redshift keeps both places equal. Redshift writes the files itself with <code>UNLOAD</code>, so the Lambda needs no extra libraries. If this step fails, Redshift undoes its table changes, but S3 cannot undo files. Gold may be wrong for that day until the retry writes it again.</p></section>
 
 <h2>How the Lambda writes to Redshift</h2>
 <p>The Lambda does not open a database connection, and no password is stored anywhere. It builds SQL text and gives it to the <b>Redshift Data API</b>, an AWS service that runs the SQL for it. The Lambda's IAM role is its login. The examples below are shortened, for one bill of 2 packets.</p>
@@ -156,7 +156,7 @@ h2+p+h3,pre+h3,table+h3,p+h3{margin-top:1.6rem}
 SELECT product_id, product_sk FROM gold.gold_dim_products;</code></pre>
 
 <h3>3. Send all the changes as one package</h3>
-<p>Python fills the values into these statements and sends them together with <code>batch_execute_statement</code>. Redshift runs them in order as <b>one transaction</b>: if any statement fails, all the table changes are undone.</p>
+<p>Python fills the values into these statements and sends them together with <code>batch_execute_statement</code>. Redshift runs them in order as <b>one transaction</b>: if any statement fails, all the table changes are undone. Files already written to S3 are not undone; the retry replaces them.</p>
 <pre><code>LOCK gold.gold_fact_pos_bills;                                        -- one load at a time
 
 DELETE FROM gold.gold_fact_pos_bill_lines WHERE event_id IN ('3f2a…');  -- remove an earlier copy, if there is one
@@ -191,6 +191,7 @@ while True:
 <h2>When something goes wrong</h2>
 <table><tr><th>Case</th><th>What happens</th></tr>
 <tr><td>A bill in a file is broken, or has an unknown store or product</td><td>Only that file's message fails. The other files load</td></tr>
+<tr><td>The Gold copy fails halfway</td><td>The Redshift changes are undone. That day's Gold files may be wrong until a retry succeeds. If all 3 tries fail, you get the email, and the next bill of that day also rewrites them</td></tr>
 <tr><td>Redshift cannot be reached</td><td>Nothing is written, and SQS tries again</td></tr>
 <tr><td>A message fails 3 times</td><td>It moves to <code>pricepulse-pos-load-dlq</code>, and an alarm emails you</td></tr>
 <tr><td>The same file or bill arrives twice</td><td>The old copy is replaced, so nothing is counted twice</td></tr>

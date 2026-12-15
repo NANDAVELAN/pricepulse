@@ -153,7 +153,11 @@ def add_partitions(table, days):
 
 
 def write_bills(bills, stores, products):
-    """Replaces these bills and their lines in Redshift and Gold S3 in one transaction, so a repeated bill never counts twice."""
+    """Replaces these bills and their lines in Redshift, then rewrites their days in Gold S3, so a repeated bill never counts twice.
+
+    If a statement fails, Redshift undoes its table changes, but S3 files already deleted or written stay that way. Gold can
+    then be wrong until the retry rewrites the same days.
+    """
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     bill_rows, line_rows = [], []
     for b in bills:
