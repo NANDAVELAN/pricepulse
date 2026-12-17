@@ -18,7 +18,7 @@ This is a learning project. The products and competitor prices are real; the cos
 - **Data:** 50 real grocery products with real names, brands and pack sizes. Their costs, stock, customers and sales history are simulated.
 - **Streaming pipeline:** carries POS bills from the till to Redshift and the Gold lake, 1 to 2 minutes after each sale.
 - **Price sync:** press **Sync prices** to read competitor prices from spencers.in and reprice the selected store with a small sales model. A queue retries a failed sync, and an email reports the result. Undo reverses the last sync.
-- **Chat:** turns a question into read-only SQL through Hugging Face, with OpenRouter as the fallback.
+- **Chat:** turns a question into read-only SQL through Amazon Bedrock, with Hugging Face and OpenRouter as fallbacks.
 
 ## Architecture
 
@@ -51,7 +51,7 @@ flowchart LR
     end
     USER[Store staff] -->|HTTPS and Cognito login when hosted| UI
     UI[React console] <--> API
-    API <-->|question to SQL| LLM[LLM: Hugging Face or OpenRouter]
+    API <-->|question to SQL| LLM[LLM: Bedrock, Hugging Face or OpenRouter]
     R -->|Redshift Data API| API
 ```
 
@@ -70,7 +70,7 @@ Step Functions runs the two batch Glue jobs. POS bills have no Silver copy: the 
 
 ![Original PricePulse AWS architecture blueprint](pipeline1.png)
 
-This blueprint is the project's starting point, not a picture of what is deployed. For example, it shows Kinesis and Flink where this version uses Firehose, SQS and a Lambda. The price model runs inside a Lambda instead of SageMaker. QuickSight, Bedrock and API Gateway are not built.
+This blueprint is the project's starting point, not a picture of what is deployed. For example, it shows Kinesis and Flink where this version uses Firehose, SQS and a Lambda. The price model runs inside a Lambda instead of SageMaker. QuickSight and API Gateway are not built. Bedrock only answers chat questions, and only when `BEDROCK_MODEL_ID` is set.
 
 ## How the dynamic pricing works
 
@@ -155,7 +155,7 @@ In Git Bash on Windows, use `./start.sh --mode mock`.
 ### Use live AWS data
 
 1. Deploy the AWS resources in the architecture above. This repo has no infrastructure-as-code, so they must be created by hand.
-2. In `store-console/backend/.env`, set `DATA_MODE=aws`, `FIREHOSE_STREAM_NAME` (for billing) and `PRICE_SYNC_QUEUE_URL` (for price sync). For chat, also set `HF_TOKEN` or `OPENROUTER_API_KEY`.
+2. In `store-console/backend/.env`, set `DATA_MODE=aws`, `FIREHOSE_STREAM_NAME` (for billing) and `PRICE_SYNC_QUEUE_URL` (for price sync). For chat, also set `BEDROCK_MODEL_ID` (uses your AWS login), `HF_TOKEN` or `OPENROUTER_API_KEY`.
 3. Run `.\start.ps1`. It opens `aws login` if your session has expired.
 
 In AWS mode, pressing **Bill** sends a real bill to Firehose, and **Sync prices** changes real prices in Redshift. A sync takes about 4 minutes; keep the app running until it finishes.

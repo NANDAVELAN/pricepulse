@@ -137,13 +137,16 @@ class AwsStoreService:
             )"""
         has_hf = bool(settings.effective_hf_api_key)
         has_or = bool(settings.openrouter_api_key.strip())
-        self.llm_connected = has_hf or has_or
-        if has_hf:
+        has_bedrock = bool(settings.bedrock_model_id.strip())
+        self.llm_connected = has_bedrock or has_hf or has_or
+        if has_bedrock:
+            self.llm_provider = "Amazon Bedrock"
+        elif has_hf:
             self.llm_provider = "HuggingFace"
         elif has_or:
             self.llm_provider = "OpenRouter (fallback)"
         else:
-            self.llm_provider = "HuggingFace / OpenRouter"
+            self.llm_provider = "Bedrock / HuggingFace / OpenRouter"
 
     def _source_meta(self, refreshed_at: str = "Live") -> SourceMeta:
         return SourceMeta(

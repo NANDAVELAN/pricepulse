@@ -6,7 +6,9 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+import boto3
 import httpx
+from botocore.config import Config
 
 from ..config import settings
 from ..models import ChatMessageInput, ChatResponse
@@ -33,6 +35,7 @@ REDSHIFT_SCHEMA_DOC = """Redshift schema `gold` tables in database `pricepulse_d
 Important conventions:
 - Bills made in this console are only in `gold_fact_pos_bills` and `gold_fact_pos_bill_lines`. Sales totals must add them with UNION ALL: `total_amt` matches `gold_fact_orders.total_amount`, and `line_taxable_amt` matches `gold_fact_sales.line_amount`. Stock on hand is the latest snapshot minus `qty` billed after it.
 - Completed revenue orders use `order_status = 'COMPLETED'`.
+- Payment totals from `gold_fact_payments` count only `payment_status = 'CAPTURED'`, because the table also holds REFUNDED and FAILED payments. Include those only if the user asks for them, and say in the answer which statuses you counted.
 - `gold_fact_inventory` and `gold_fact_competitor` contain historical snapshots; use `ROW_NUMBER() OVER (PARTITION BY product_sk ORDER BY snapshot_date DESC, snapshot_timestamp DESC)` (or `observation_date DESC, observed_at DESC`) to get the latest state per product for a store.
 - Always anchor date filters relative to the store's latest `order_date` or `bill_date` rather than `CURRENT_DATE`.
 - `gold_fact_returns.product_sk` is NULL when the order had several products, because the source does not say which one came back. Say so when ranking returned products.
@@ -124,6 +127,17 @@ def _extract_tables_used(sql: str) -> list[str]:
 def _build_provider_specs() -> list[ProviderSpec]:
     specs: dict[str, ProviderSpec] = {}
 
+    bedrock_model = settings.bedrock_model_id.strip()
+    if bedrock_model:
+        specs["bedrock"] = ProviderSpec(
+            name="bedrock",
+            display_name="Amazon Bedrock",
+            api_key="aws-login",
+            endpoint="",
+            headers={},
+            models=[bedrock_model],
+        )
+
     hf_key = settings.effective_hf_api_key
     specs["huggingface"] = ProviderSpec(
         name="huggingface",
@@ -160,6 +174,83 @@ def _build_provider_specs() -> list[ProviderSpec]:
         if fallback_name not in settings.provider_order_list:
             ordered.append(spec)
     return ordered
+
+
+def _run_tool(name: str | None, args: dict[str, Any], aws_service: AwsStoreService, tables_touched: list[str]) -> str:
+    if name != "run_redshift_query":
+        result: Any = {"error": f"Unknown tool: {name}"}
+    else:
+        try:
+            safe_sql = validate_readonly_sql(str(args.get("sql") or ""))
+            for tbl in _extract_tables_used(safe_sql):
+                if tbl not in tables_touched:
+                    tables_touched.append(tbl)
+            rows = aws_service.db.execute_sql(safe_sql, timeout_seconds=30.0, max_rows=CHAT_MAX_ROWS)
+            result = {"row_count": len(rows), "rows": rows[:50]}
+        except Exception as sql_exc:
+            result = {"error": str(sql_exc)}
+    return json.dumps(result, ensure_ascii=False, default=str)
+
+
+def _call_bedrock_with_tools(
+    model_id: str,
+    base_messages: list[dict[str, Any]],
+    aws_service: AwsStoreService,
+    deadline: float,
+) -> tuple[str, list[str]]:
+    system = [{"text": m["content"]} for m in base_messages if m["role"] == "system"]
+    messages: list[dict[str, Any]] = []
+    for m in base_messages:
+        if m["role"] == "system" or not m["content"].strip():
+            continue
+        # Bedrock wants the chat to start with the user and the two sides to take turns
+        if messages and messages[-1]["role"] == m["role"]:
+            messages[-1]["content"].append({"text": m["content"]})
+        elif messages or m["role"] == "user":
+            messages.append({"role": m["role"], "content": [{"text": m["content"]}]})
+
+    fn = TOOLS[0]["function"]
+    tool_config = {"tools": [{"toolSpec": {
+        "name": fn["name"], "description": fn["description"], "inputSchema": {"json": fn["parameters"]},
+    }}]}
+    tables_touched: list[str] = []
+
+    for _ in range(6):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Chat time limit reached.")
+        client = boto3.client("bedrock-runtime", region_name=settings.aws_region, config=Config(
+            connect_timeout=5,
+            read_timeout=min(settings.llm_timeout_seconds, remaining),
+            retries={"total_max_attempts": 1},
+        ))
+        reply = client.converse(
+            modelId=model_id,
+            system=system,
+            messages=messages,
+            toolConfig=tool_config,
+            inferenceConfig={"maxTokens": settings.llm_max_tokens, "temperature": settings.llm_temperature},
+        )["output"]["message"]
+        calls = [block["toolUse"] for block in reply["content"] if "toolUse" in block]
+
+        if not calls:
+            text = "".join(block.get("text", "") for block in reply["content"])
+            # Some Nova models write their reasoning into the answer
+            text = re.sub(r"<thinking>.*?</thinking>", "", text, flags=re.DOTALL).strip()
+            if not text:
+                raise RuntimeError(f"Amazon Bedrock model {model_id} returned empty content.")
+            return text, tables_touched
+
+        messages.append(reply)
+        messages.append({"role": "user", "content": [
+            {"toolResult": {
+                "toolUseId": call["toolUseId"],
+                "content": [{"text": _run_tool(call["name"], call["input"], aws_service, tables_touched)}],
+            }}
+            for call in calls
+        ]})
+
+    raise RuntimeError("Amazon Bedrock exceeded maximum tool-call iterations.")
 
 
 def _call_model_with_tools(
@@ -225,25 +316,11 @@ def _call_model_with_tools(
             except json.JSONDecodeError:
                 args = {}
 
-            if fn_name != "run_redshift_query":
-                tool_result: Any = {"error": f"Unknown tool: {fn_name}"}
-            else:
-                raw_sql = str(args.get("sql") or "")
-                try:
-                    safe_sql = validate_readonly_sql(raw_sql)
-                    for tbl in _extract_tables_used(safe_sql):
-                        if tbl not in tables_touched:
-                            tables_touched.append(tbl)
-                    rows = aws_service.db.execute_sql(safe_sql, timeout_seconds=30.0, max_rows=CHAT_MAX_ROWS)
-                    tool_result = {"row_count": len(rows), "rows": rows[:50]}
-                except Exception as sql_exc:
-                    tool_result = {"error": str(sql_exc)}
-
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc["id"],
-                    "content": json.dumps(tool_result, ensure_ascii=False, default=str),
+                    "content": _run_tool(fn_name, args, aws_service, tables_touched),
                 }
             )
 
@@ -293,9 +370,14 @@ def answer_llm_chat(
                     failures.append("Chat time limit reached")
                     break
                 try:
-                    answer_text, tables_touched = _call_model_with_tools(
-                        client, spec, model_id, base_messages, aws_service, deadline
-                    )
+                    if spec.name == "bedrock":
+                        answer_text, tables_touched = _call_bedrock_with_tools(
+                            model_id, base_messages, aws_service, deadline
+                        )
+                    else:
+                        answer_text, tables_touched = _call_model_with_tools(
+                            client, spec, model_id, base_messages, aws_service, deadline
+                        )
                     aws_service.llm_connected = True
                     aws_service.llm_provider = spec.display_name if idx == 0 else f"{spec.display_name} (fallback)"
                     src_tables = " · ".join(tables_touched) if tables_touched else "pricepulse_dw.gold summary"

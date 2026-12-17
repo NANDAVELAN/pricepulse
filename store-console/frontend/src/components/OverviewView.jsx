@@ -228,8 +228,8 @@ export default function OverviewView({
 
       <p className="foot">
         {source_meta?.mode === "mock"
-          ? "Local mock mode: FastAPI serves sample store data and scripted chat replies. Switch DATA_MODE=aws for live Redshift Gold tables and OpenRouter AI."
-          : "Live mode: Ask PricePulse uses Hugging Face AI (with OpenRouter fallback) and read-only SQL queries against Redshift pricepulse_dw.gold."}
+          ? "Local mock mode: FastAPI serves sample store data and scripted chat replies. Switch DATA_MODE=aws for live Redshift Gold tables and AI chat."
+          : "Live mode: Ask PricePulse uses an AI model and read-only SQL queries against Redshift pricepulse_dw.gold."}
       </p>
     </section>
   );

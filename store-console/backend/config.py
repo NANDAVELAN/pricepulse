@@ -26,12 +26,15 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = 60
 
     # LLM Provider Order & Runtime Settings (all keys/models configured via .env)
-    llm_provider_order: str = "huggingface,openrouter"
+    llm_provider_order: str = "bedrock,huggingface,openrouter"
     llm_timeout_seconds: float = 45.0
     llm_max_tokens: int = 1200
     llm_temperature: float = 0.2
 
-    # Hugging Face Inference Providers (Primary)
+    # Amazon Bedrock. Uses the AWS login, so it has no key. Empty = off
+    bedrock_model_id: str = ""
+
+    # Hugging Face Inference Providers
     hf_token: str = ""
     hf_api_key: str = ""
     hf_model_id: str = "openai/gpt-oss-20b"
@@ -39,7 +42,7 @@ class Settings(BaseSettings):
     hf_fallback_models: str = ""
     hf_base_url: str = "https://router.huggingface.co/v1"
 
-    # OpenRouter (Fallback)
+    # OpenRouter
     openrouter_api_key: str = ""
     openrouter_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
     openrouter_fallback_models: str = (

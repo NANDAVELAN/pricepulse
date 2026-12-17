@@ -58,7 +58,7 @@ export default function ChatCard({ storeId, sourceMeta }) {
         <div>
           <h2>Ask PricePulse</h2>
           <span>
-            Ask about your store in plain English. Powered by Hugging Face (OpenRouter fallback) querying live Redshift Gold tables.
+            Ask about your store in plain English. An AI model queries the live Redshift Gold tables.
           </span>
         </div>
         <div className="ctx">
@@ -67,8 +67,8 @@ export default function ChatCard({ storeId, sourceMeta }) {
           <span>
             {sourceMeta?.mode === "aws"
               ? sourceMeta?.llm_connected
-                ? `${sourceMeta?.llm_provider || "HuggingFace"}: connected`
-                : `${sourceMeta?.llm_provider || "HuggingFace / OpenRouter"}: key needed`
+                ? `${sourceMeta?.llm_provider || "AI model"}: connected`
+                : `${sourceMeta?.llm_provider || "AI model"}: key needed`
               : "Mock assistant"}
           </span>
         </div>

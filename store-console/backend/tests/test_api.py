@@ -35,7 +35,7 @@ REAL_CRAWL = price_crawler.crawl
 
 def setup_function():
     settings.data_mode = "mock"
-    settings.cognito_user_pool_id = settings.cognito_client_id = ""
+    settings.cognito_user_pool_id = settings.cognito_client_id = settings.bedrock_model_id = ""
     mock_service.reset()
 
 
@@ -356,6 +356,55 @@ def test_aws_chat_runs_query_and_caps_rows(aws_fake, monkeypatch):
     assert r["answer"] == "Done."
     assert json.loads(sent[1]["messages"][-1]["content"])["row_count"] == 100
     assert len(pages) == 1
+
+
+class FakeBedrock:
+    def __init__(self, replies):
+        self.replies, self.sent = list(replies), []
+
+    def converse(self, **kw):
+        self.sent.append(json.loads(json.dumps(kw)))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return {"output": {"message": {"role": "assistant", "content": reply}}}
+
+
+def _use_bedrock(monkeypatch, aws_fake, replies):
+    bedrock = FakeBedrock(replies)
+    fakes = {"redshift-data": aws_fake.redshift, "bedrock-runtime": bedrock}
+    monkeypatch.setattr(boto3, "client", lambda name, **_: fakes[name])
+    monkeypatch.setattr(settings, "bedrock_model_id", "test-model")
+    monkeypatch.setattr(settings, "llm_provider_order", "bedrock,huggingface,openrouter")
+    return bedrock
+
+
+def test_aws_chat_uses_bedrock_and_blocks_writes(aws_fake, monkeypatch):
+    def call(n, sql):
+        return [{"toolUse": {"toolUseId": n, "name": "run_redshift_query", "input": {"sql": sql}}}]
+
+    bedrock = _use_bedrock(monkeypatch, aws_fake, [
+        call("1", "DELETE FROM gold.gold_dim_stores"),
+        call("2", "SELECT store_id FROM gold.gold_dim_stores LIMIT 5"),
+        [{"text": "<thinking>secret</thinking>\nDone."}],
+    ])
+    _fake_llm(monkeypatch, lambda request: pytest.fail("Hugging Face must not be called"))
+    history = [{"role": r, "content": c} for r, c in [("assistant", "Hi"), ("user", "A"), ("user", "B"), ("assistant", "C")]]
+    r = client.post("/api/chat", json={"store_id": "S001", "question": "Stores?", "history": history}).json()
+
+    assert r["answer"] == "Done."
+    assert r["context_sources"].startswith("Amazon Bedrock (test-model)")
+    assert [m["role"] for m in bedrock.sent[0]["messages"]] == ["user", "assistant", "user"]
+    assert "Only read-only" in bedrock.sent[1]["messages"][-1]["content"][0]["toolResult"]["content"][0]["text"]
+    assert "row_count" in bedrock.sent[2]["messages"][-1]["content"][0]["toolResult"]["content"][0]["text"]
+    assert not any("DELETE" in q for q in aws_fake.redshift.queries)
+
+
+def test_aws_chat_falls_back_when_bedrock_fails(aws_fake, monkeypatch):
+    _use_bedrock(monkeypatch, aws_fake, [RuntimeError("AccessDenied")])
+    _fake_llm(monkeypatch, lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "From HF."}}]}))
+    r = client.post("/api/chat", json={"store_id": "S001", "question": "Hi?"}).json()
+    assert r["answer"] == "From HF."
 
 
 def test_aws_chat_stops_at_total_time_limit(aws_fake, monkeypatch):
