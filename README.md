@@ -1,10 +1,10 @@
 # PricePulse
 
-A retail pricing and sales analytics project on AWS. Store data moves through a Bronze → Silver → Gold lakehouse on S3, with Redshift serving the Gold layer, and a web console lets store staff see sales, check stock, bill customers and ask questions in plain English.
+A retail pricing and sales analytics project on AWS. Store data moves through a Bronze → Silver → Gold data lake on S3 into a Redshift warehouse, and a web console lets store staff see sales, check stock, bill customers and ask questions in plain English.
 
 **Live demo:** https://d2f8h0r4qi6ge7.cloudfront.net (needs a login, with no public sign-up, and may be offline to save AWS credits). To try the console without an account, [run it locally](#run-it-locally) in mock mode.
 
-**The problem:** a grocery store has to react to competitor prices without giving away its margin, and to do that it needs its sales, stock and price data in one place. PricePulse puts that data in a lakehouse, then uses it to suggest a better price for each product, apply it within safe limits, and undo it if needed.
+**The problem:** a grocery store has to react to competitor prices without giving away its margin, and to do that it needs its sales, stock and price data in one place. PricePulse puts that data in a warehouse, then uses it to suggest a better price for each product, apply it within safe limits, and undo it if needed.
 
 This is a learning project. The products and competitor prices are real; the costs, stock, customers and sales history are simulated.
 
@@ -14,7 +14,7 @@ This is a learning project. The products and competitor prices are real; the cos
 
 - **Store Console:** overview, inventory, sales and billing screens for each store.
 - **POS billing:** calculates discount, GST at each product's own rate and round-off, then publishes each completed bill as an event.
-- **Batch pipeline:** cleans 12 source datasets (about 700,000 rows) through the lakehouse layers and loads Gold into Redshift.
+- **Batch pipeline:** cleans 12 source datasets (about 700,000 rows) and loads a Redshift warehouse.
 - **Data:** 50 real grocery products with real names, brands and pack sizes. Their costs, stock, customers and sales history are simulated.
 - **Streaming pipeline:** carries POS bills from the till to Redshift and the Gold lake, 1 to 2 minutes after each sale.
 - **Price sync:** press **Sync prices** to read competitor prices from spencers.in and reprice the selected store with a small sales model. A queue retries a failed sync, and an email reports the result. Undo reverses the last sync.
@@ -59,7 +59,7 @@ Step Functions runs the two batch Glue jobs. POS bills have no Silver copy: the 
 
 ### The parts, end to end
 
-1. **Lakehouse.** Glue (PySpark) jobs clean 12 source files into Silver, then build Gold tables and load them into Redshift.
+1. **Data lake.** Glue (PySpark) jobs clean 12 source files into Silver, then build Gold tables and load them into Redshift.
 2. **Warehouse.** The `gold` schema is a galaxy schema: 6 dimension tables shared by 7 batch fact tables (orders, sales, payments, returns, inventory, competitor prices and price changes), plus 2 tables for POS bills. See [redshift_schema.md](redshift_schema.md).
 3. **POS bills.** Pressing **Bill** sends an event to Firehose, which writes JSON Lines to S3. Each new file sends a message through SQS to a Lambda, which loads the bills into Redshift and rewrites that day in Gold S3. There is one row per `event_id`, so a repeated event does not create a second bill.
 4. **Price sync.** The app collects competitor prices and sends them through SQS to a Lambda, which decides the new prices. See [below](#how-the-dynamic-pricing-works).
