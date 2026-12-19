@@ -13,3 +13,9 @@ PROJECT_STATE.md
 
 # Local code graph
 graphify-out/
+
+# Terraform: the state holds account details and stays on this computer
+infra/.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
