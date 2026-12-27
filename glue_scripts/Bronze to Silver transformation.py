@@ -36,6 +36,8 @@ def configure_spark(spark):
     # Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
     spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
     spark.conf.set("spark.sql.session.timeZone", "UTC")
+    # Otherwise Spark reads only the columns a query needs, and a count does not notice rows with too few columns
+    spark.conf.set("spark.sql.csv.parser.columnPruning.enabled", "false")
 
 
 def resolve_tables(selection: str) -> list:
@@ -128,10 +130,10 @@ def split_rejects_and_dedupe(
             F.when(F.col(pk_col).isNull(), F.lit(f"null_or_empty_{pk_col}")),
         ),
     )
-    if rejects_df.limit(1).count() > 0:
-        rejects_df.write.mode("overwrite").format("parquet").option("compression", "snappy").save(
-            f"{silver_root}/_rejects/{table_name}/"
-        )
+    # Written even when empty, so the folder always describes the latest run
+    rejects_df.write.mode("overwrite").format("parquet").option("compression", "snappy").save(
+        f"{silver_root}/_rejects/{table_name}/"
+    )
 
     clean_df = df.filter(~bad_cond)
     order_exprs = [F.col(c).desc_nulls_last() for c in order_cols] + [
