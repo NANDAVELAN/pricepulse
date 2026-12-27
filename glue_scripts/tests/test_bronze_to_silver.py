@@ -108,3 +108,25 @@ def test_row_counts_are_logged(lake, capsys):
     lake.write("order_lines", [*lines, lines[0], {**lines[0], "order_line_id": "L9", "quantity": "two"}])
     lake.to_silver("orders,order_lines")
     assert "[order_lines] read 6, written 4, rejected 1, deduplicated 1" in capsys.readouterr().out
+
+
+def test_one_bad_table_leaves_all_of_silver_as_it_was(lake):
+    lake.to_silver()
+    lake.change("stores", city="Madurai")
+    lake.change("products", list_price="abc")
+    lake.change("payments", amount="abc")
+    with pytest.raises(ValueError) as error:
+        lake.to_silver()
+    assert "products: 1 of 2 rows" in str(error.value) and "payments: 1 of 1 rows" in str(error.value)  # both, not only the first
+    assert [r.city for r in lake.silver("stores")] == ["Chennai"]
+    assert len(lake.silver("products")) == 2 and len(lake.silver("payments")) == 1
+
+
+def test_an_error_in_the_last_step_of_a_table_also_leaves_silver_as_it_was(lake):
+    lake.to_silver("stores,suppliers")
+    lake.change("stores", city="Madurai")
+    real = lake.b2s.PROCESS["suppliers"]
+    lake.b2s.PROCESS["suppliers"] = lambda root: real(root).withColumn("boom", lake.b2s.F.expr("raise_error('boom')"))
+    with pytest.raises(Exception, match="boom"):
+        lake.to_silver("stores,suppliers")
+    assert [r.city for r in lake.silver("stores")] == ["Chennai"]

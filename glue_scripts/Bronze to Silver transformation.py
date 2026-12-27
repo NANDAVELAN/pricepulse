@@ -76,6 +76,10 @@ def configure_spark(spark):
     spark.conf.set("spark.sql.csv.parser.columnPruning.enabled", "false")
 
 
+# {table: (rows read, rejected, written)} for this run
+row_counts = {}
+
+
 def resolve_tables(selection: str) -> list:
     if not selection or selection.lower() == "all":
         return ALL_TABLES
@@ -198,9 +202,7 @@ def split_rejects_and_dedupe(
         F.count("*"), F.count_if(is_bad), F.count_distinct(F.when(~is_bad, F.col(pk_col)))
     ).first()
     print(f"[{table_name}] read {read}, written {written}, rejected {rejected}, deduplicated {read - rejected - written}")
-    limit = max_reject_pct_reference if table_name in REFERENCE_TABLES else max_reject_pct
-    if rejected * 100 > limit * read:
-        raise ValueError(f"{table_name}: {rejected} of {read} rows rejected, the limit is {limit}%. See {silver_root}/_rejects/{table_name}/")
+    row_counts[table_name] = read, rejected, written
 
     # After the checks, so a bad new row cannot replace a good older one
     clean_df = checked.filter(~is_bad).drop("reject_reason", "_corrupt_record").withColumns({c: typed(c, t) for c, t in types.items()})
@@ -270,10 +272,20 @@ def write_silver(df: DataFrame, table_name: str, silver_root: str, partition_col
     sync_catalog_table(df, table_name, out_path, partition_cols)
 
 
+def check_reject_limits(silver_root: str):
+    problems = []
+    for table, (read, rejected, _) in row_counts.items():
+        limit = max_reject_pct_reference if table in REFERENCE_TABLES else max_reject_pct
+        if rejected * 100 > limit * read:
+            problems.append(f"{table}: {rejected} of {read} rows rejected, the limit is {limit}%")
+    if problems:
+        raise ValueError(f"Nothing was written to Silver. {'; '.join(problems)}. The rows and reasons are in {silver_root}/_rejects/")
+
+
 # ==============================================================================
 # TABLE TRANSFORMS
 # ==============================================================================
-def process_stores(silver_root: str):
+def process_stores(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "stores",
         ["store_id", "store_name", "city", "country", "store_type", "opened_date", "timezone", "is_active"],
@@ -292,10 +304,10 @@ def process_stores(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "stores", silver_root)
+    return out
 
 
-def process_suppliers(silver_root: str):
+def process_suppliers(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "suppliers",
         ["supplier_id", "supplier_name", "country", "lead_time_days", "payment_terms", "active"],
@@ -312,10 +324,10 @@ def process_suppliers(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "suppliers", silver_root)
+    return out
 
 
-def process_products(silver_root: str):
+def process_products(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "products",
         [
@@ -353,10 +365,10 @@ def process_products(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "products", silver_root)
+    return out
 
 
-def process_customers(silver_root: str):
+def process_customers(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "customers",
         ["customer_id", "customer_segment", "city", "country", "signup_date", "loyalty_tier", "email", "is_active"],
@@ -375,10 +387,10 @@ def process_customers(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "customers", silver_root)
+    return out
 
 
-def process_promotions(silver_root: str):
+def process_promotions(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "promotions",
         ["promotion_id", "promotion_name", "promotion_type", "discount_value", "start_date", "end_date", "channel", "status"],
@@ -397,7 +409,7 @@ def process_promotions(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "promotions", silver_root)
+    return out
 
 
 def process_orders(silver_root: str) -> DataFrame:
@@ -441,11 +453,10 @@ def process_orders(silver_root: str) -> DataFrame:
         "_run_id",
     )
 
-    write_silver(out, "orders", silver_root, ["order_date"])
     return out
 
 
-def process_order_lines(silver_root: str, orders_df: DataFrame = None):
+def process_order_lines(silver_root: str, orders_df: DataFrame = None) -> DataFrame:
     raw = read_bronze_csv(
         "order_lines",
         [
@@ -483,10 +494,10 @@ def process_order_lines(silver_root: str, orders_df: DataFrame = None):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "order_lines", silver_root, ["order_date"])
+    return out
 
 
-def process_payments(silver_root: str):
+def process_payments(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "payments",
         [
@@ -511,10 +522,10 @@ def process_payments(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "payments", silver_root, ["payment_date"])
+    return out
 
 
-def process_returns(silver_root: str):
+def process_returns(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "returns",
         ["return_id", "order_id", "customer_id", "return_timestamp", "reason", "refund_amount", "return_status"],
@@ -535,10 +546,10 @@ def process_returns(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "returns", silver_root, ["return_date"])
+    return out
 
 
-def process_inventory_snapshots(silver_root: str):
+def process_inventory_snapshots(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "inventory_snapshots",
         ["snapshot_id", "snapshot_timestamp", "store_id", "product_id", "on_hand_qty", "reserved_qty", "reorder_point", "source_system"],
@@ -568,10 +579,10 @@ def process_inventory_snapshots(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "inventory_snapshots", silver_root, ["snapshot_date"])
+    return out
 
 
-def process_competitor_prices(silver_root: str):
+def process_competitor_prices(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "competitor_prices",
         [
@@ -597,10 +608,10 @@ def process_competitor_prices(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "competitor_prices", silver_root, ["observation_date"])
+    return out
 
 
-def process_price_changes(silver_root: str):
+def process_price_changes(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "price_changes",
         ["price_change_id", "product_id", "store_id", "old_price", "new_price", "effective_timestamp", "reason"],
@@ -624,12 +635,21 @@ def process_price_changes(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "price_changes", silver_root, ["effective_date"])
+    return out
 
 
 # ==============================================================================
 # MAIN EXECUTION
 # ==============================================================================
+PARTITION_COLS = {
+    "orders": ["order_date"],
+    "order_lines": ["order_date"],
+    "payments": ["payment_date"],
+    "returns": ["return_date"],
+    "inventory_snapshots": ["snapshot_date"],
+    "competitor_prices": ["observation_date"],
+    "price_changes": ["effective_date"],
+}
 PROCESS = {
     "stores": process_stores,
     "suppliers": process_suppliers,
@@ -645,15 +665,27 @@ PROCESS = {
 
 
 def run_tables(selected: list, silver_root: str):
-    orders_cache = None
+    """Prepares and checks every table first, and only then overwrites Silver, so bad data changes nothing."""
+    row_counts.clear()
+    tables = {}
     if "orders" in selected:
-        orders_cache = process_orders(silver_root)
-
+        tables["orders"] = process_orders(silver_root).persist()
     for tbl in selected:
         if tbl == "order_lines":
-            process_order_lines(silver_root, orders_cache)
+            tables[tbl] = process_order_lines(silver_root, tables.get("orders")).persist()
         elif tbl != "orders":
-            PROCESS[tbl](silver_root)
+            tables[tbl] = PROCESS[tbl](silver_root).persist()
+    check_reject_limits(silver_root)
+
+    # Counting computes every value of the kept (persisted) rows, so an error shows up here and not during the write
+    for tbl, df in tables.items():
+        rows, expected = df.count(), row_counts[tbl][2]
+        if rows != expected:
+            raise ValueError(f"Nothing was written to Silver. {tbl} has {rows} rows ready, but {expected} passed the checks")
+
+    for tbl, df in tables.items():
+        write_silver(df, tbl, silver_root, PARTITION_COLS.get(tbl))
+        df.unpersist()
 
 
 # Glue runs this file as __main__; the tests import it, which starts nothing
