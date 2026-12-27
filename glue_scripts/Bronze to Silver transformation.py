@@ -38,6 +38,8 @@ ALL_TABLES = [
 # --max_reject_pct and --max_reject_pct_reference
 max_reject_pct = 1.0
 max_reject_pct_reference = 0.0
+# A table with no rows is more likely a broken file than a real change. Allow it for one run with --allow_large_delete true
+allow_large_delete = False
 REFERENCE_TABLES = ["stores", "suppliers", "products", "promotions"]
 
 # Every value that is not plain text. A value that does not fit its type is rejected, and so is a number below 0
@@ -277,7 +279,7 @@ def write_silver(df: DataFrame, table_name: str, silver_root: str, partition_col
     if partition_cols:
         df = df.repartition(*partition_cols)  # one file per date instead of one per Spark task
     writer = df.write.mode("overwrite").format("parquet").option("compression", "snappy")
-    if partition_cols:
+    if partition_cols and not df.isEmpty():  # an empty table split by date has no files at all, so nobody could read it
         writer = writer.partitionBy(*partition_cols)
     writer.save(out_path)
     sync_catalog_table(df, table_name, out_path, partition_cols)
@@ -285,10 +287,12 @@ def write_silver(df: DataFrame, table_name: str, silver_root: str, partition_col
 
 def check_reject_limits(silver_root: str):
     problems = []
-    for table, (read, rejected, _) in row_counts.items():
+    for table, (read, rejected, written) in row_counts.items():
         limit = max_reject_pct_reference if table in REFERENCE_TABLES else max_reject_pct
         if rejected * 100 > limit * read:
             problems.append(f"{table}: {rejected} of {read} rows rejected, the limit is {limit}%")
+        elif not written and not allow_large_delete:
+            problems.append(f"{table}: no rows to write")
     if problems:
         raise ValueError(f"Nothing was written to Silver. {'; '.join(problems)}. The rows and reasons are in {silver_root}/_rejects/")
 
@@ -702,7 +706,7 @@ def run_tables(selected: list, silver_root: str):
 # Glue runs this file as __main__; the tests import it, which starts nothing
 if __name__ == "__main__":
     raw_args = getResolvedOptions(sys.argv, ["JOB_NAME"])
-    optional_keys = ["--bronze_bucket", "--silver_bucket", "--silver_database", "--tables", "--max_reject_pct", "--max_reject_pct_reference"]
+    optional_keys = ["--bronze_bucket", "--silver_bucket", "--silver_database", "--tables", "--max_reject_pct", "--max_reject_pct_reference", "--allow_large_delete"]
     extra_args = {}
     for key in optional_keys:
         if key in sys.argv:
@@ -716,6 +720,7 @@ if __name__ == "__main__":
     tables_arg = extra_args.get("tables", "all").strip()
     max_reject_pct = float(extra_args.get("max_reject_pct", max_reject_pct))
     max_reject_pct_reference = float(extra_args.get("max_reject_pct_reference", max_reject_pct_reference))
+    allow_large_delete = extra_args.get("allow_large_delete", "false").strip().lower() == "true"
 
     sc = SparkContext.getOrCreate()
     glueContext = GlueContext(sc)

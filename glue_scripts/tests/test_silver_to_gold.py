@@ -1,6 +1,7 @@
 """The Silver to Gold job on the Silver tables that the first job builds from small CSVs."""
 
 import pytest
+from conftest import ROWS
 from pyspark.sql import functions as F
 
 
@@ -52,3 +53,80 @@ def test_a_repeated_or_missing_key_stops_the_job_before_it_writes(lake):
     assert "gold_fact_payments: 0 rows without payment_id, 1 duplicates" in str(error.value)
     assert "gold_fact_returns: 2 rows without return_id" in str(error.value)
     assert not (lake.root / "gold").exists()
+
+
+def many(table, count=20):
+    """The first clean row of a table, copied under new IDs."""
+    row = ROWS[table][0]
+    return [{**row, next(iter(row)): f"{table}-{n}"} for n in range(count)]
+
+
+def test_rows_gone_from_the_source_leave_redshift_but_rows_of_the_app_stay(lake):
+    redshift = lake.connect_redshift()
+    for table in ("price_changes", "competitor_prices"):
+        lake.write(table, many(table))
+    lake.to_silver("stores,suppliers,products,price_changes,competitor_prices")
+    lake.to_gold("gold_dim_stores,gold_dim_suppliers,gold_dim_products,gold_fact_price_changes,gold_fact_competitor")
+    redshift.db.execute("INSERT INTO gold_fact_price_changes (price_change_id) VALUES ('SYNC-ST1-P1'), ('UNDO-ST1-P1')")
+    redshift.db.execute("INSERT INTO gold_fact_competitor (observation_id) VALUES ('WEB-ST1-P1')")
+    for table in ("price_changes", "competitor_prices"):
+        lake.write(table, many(table)[1:])
+    lake.to_silver("price_changes,competitor_prices")
+    lake.to_gold("gold_fact_price_changes,gold_fact_competitor")
+    for table, key, app_rows in (("gold_fact_price_changes", "price_change_id", ["SYNC-ST1-P1", "UNDO-ST1-P1"]),
+                                 ("gold_fact_competitor", "observation_id", ["WEB-ST1-P1"])):
+        in_s3 = [r[key] for r in lake.gold(table)]
+        assert len(in_s3) == 19
+        assert redshift.column(table, key) == sorted(in_s3 + app_rows)
+
+
+def test_a_product_gone_from_the_source_becomes_inactive_everywhere(lake):
+    redshift = lake.connect_redshift()
+    lake.write("products", ROWS["products"] + many("products"))
+    lake.to_silver("suppliers,products")
+    lake.to_gold("gold_dim_suppliers,gold_dim_products")
+    lake.write("products", ROWS["products"] + many("products")[1:])
+    for _ in range(2):  # it must survive the next run too
+        lake.to_silver("products")
+        lake.to_gold("gold_dim_products")
+        assert [r.product_id for r in lake.gold("gold_dim_products") if not r.is_active] == ["products-0"]
+        assert redshift.db.execute("SELECT product_id FROM gold_dim_products WHERE NOT is_active").fetchall() == [("products-0",)]
+        assert len(redshift.column("gold_dim_products", "product_id")) == 22
+
+
+def test_a_load_that_deletes_too_much_changes_nothing_unless_allowed(lake):
+    redshift = lake.connect_redshift()
+    lake.write("payments", many("payments"))
+    lake.to_silver("customers,stores,orders,payments")
+    lake.to_gold("gold_dim_customers,gold_dim_stores,gold_fact_payments")
+    lake.write("payments", many("payments")[3:])
+    lake.change("stores", city="Madurai")
+    lake.to_silver("stores,payments")
+    with pytest.raises(ValueError, match="gold_fact_payments: 3 of 20 rows would be deleted"):
+        lake.to_gold("gold_dim_customers,gold_dim_stores,gold_fact_payments")
+    assert len(lake.gold("gold_fact_payments")) == len(redshift.column("gold_fact_payments", "payment_id")) == 20
+    assert redshift.column("gold_dim_stores", "city") == [r.city for r in lake.gold("gold_dim_stores")] == ["Chennai"]
+    lake.s2g.allow_large_delete = True
+    lake.to_gold("gold_dim_customers,gold_dim_stores,gold_fact_payments")
+    assert len(lake.gold("gold_fact_payments")) == len(redshift.column("gold_fact_payments", "payment_id")) == 17
+
+
+def test_redshift_refuses_when_it_holds_rows_that_s3_never_had(lake):
+    redshift = lake.connect_redshift()
+    lake.to_silver("customers,stores,orders,payments")
+    lake.to_gold("gold_dim_customers,gold_dim_stores,gold_fact_payments")
+    redshift.db.execute("INSERT INTO gold_fact_payments (payment_id) VALUES ('old-1')")
+    with pytest.raises(Exception):
+        lake.to_gold("gold_fact_payments")
+    assert redshift.column("gold_fact_payments", "payment_id") == ["PAY1", "old-1"]
+
+
+def test_an_empty_table_is_refused(lake):
+    lake.to_silver("customers,stores,orders,payments")
+    real = lake.s2g.read_silver_table
+    lake.s2g.read_silver_table = lambda name: real(name).limit(0) if name == "payments" else real(name)
+    with pytest.raises(ValueError, match="gold_fact_payments: no rows to load"):
+        lake.to_gold("gold_dim_customers,gold_dim_stores,gold_fact_payments")
+    lake.s2g.allow_large_delete = True
+    lake.to_gold("gold_dim_customers,gold_dim_stores,gold_fact_payments")
+    assert lake.gold("gold_fact_payments") == []

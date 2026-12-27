@@ -134,7 +134,7 @@ def test_an_error_in_the_last_step_of_a_table_also_leaves_silver_as_it_was(lake)
 
 def test_a_clean_run_clears_the_rejects_of_the_run_before(lake):
     lake.b2s.max_reject_pct = 100
-    lake.change("payments", payment_id="")
+    lake.write("payments", [ROWS["payments"][0], {**ROWS["payments"][0], "payment_id": ""}])
     lake.to_silver("payments")
     assert list(lake.rejects("payments").values()) == ["null_or_empty_payment_id"]
     lake.write("payments", ROWS["payments"])
@@ -152,3 +152,14 @@ def test_every_run_has_its_own_run_id(lake):
     run_id = lake.b2s.get_run_id({"JOB_NAME": "bronze-job", "JOB_RUN_ID": "jr_123"})
     assert run_id == "jr_123"
     assert lake.b2s.get_run_id({"JOB_NAME": "bronze-job", "JOB_RUN_ID": None}).startswith("bronze-job-20")  # not started by Glue
+
+
+def test_an_empty_source_file_does_not_empty_a_silver_table(lake):
+    lake.to_silver("payments")
+    lake.write("payments", [])
+    with pytest.raises(ValueError, match="payments: no rows to write"):
+        lake.to_silver("payments")
+    assert len(lake.silver("payments")) == 1
+    lake.b2s.allow_large_delete = True
+    lake.to_silver("payments")
+    assert lake.silver("payments") == []

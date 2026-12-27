@@ -7,6 +7,7 @@ from awsglue.dynamicframe import DynamicFrame
 from pyspark.context import SparkContext
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
+from pyspark.errors import AnalysisException
 
 # ==============================================================================
 # CONFIGURATION — Adjust bucket/connection names if needed
@@ -43,6 +44,18 @@ FACT_ORDER = [
     "gold_fact_competitor",
     "gold_fact_price_changes",
 ]
+
+# Rows that are gone from the source are deleted, but old sales still need the names of old products and stores
+KEPT_AS_INACTIVE = ["gold_dim_products", "gold_dim_stores"]
+# The price sync writes these straight to Redshift. They are never in S3, so this job must not delete them
+APP_ROWS = {
+    "gold_fact_price_changes": "SUBSTRING(price_change_id, 1, 5) IN ('SYNC-', 'UNDO-')",
+    "gold_fact_competitor": "SUBSTRING(observation_id, 1, 4) = 'WEB-'",
+}
+# A larger share of a table is more likely a broken file than a real change. Allow it for one run with --allow_large_delete true
+MAX_DELETE_PCT = 10
+allow_large_delete = False
+
 
 def configure_spark(spark):
     # Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
@@ -118,8 +131,22 @@ def upsert_to_redshift(df: DataFrame, table_name: str, merge_key: str):
     stage_fqn = f"{REDSHIFT_SCHEMA}.stg_{table_name}"
     col_list = ", ".join(df.columns)
 
+    # The rows of earlier runs that the source no longer has
+    in_scope = "is_active" if table_name in KEPT_AS_INACTIVE else f"NOT ({APP_ROWS.get(table_name, 'FALSE')})"
+    gone = f"{in_scope} AND {merge_key} NOT IN (SELECT {merge_key} FROM {stage_fqn})"
+    remove_gone = f"UPDATE {target_fqn} SET is_active = FALSE" if table_name in KEPT_AS_INACTIVE else f"DELETE FROM {target_fqn}"
+    # Redshift may hold rows that S3 never had, so it checks the limit too. Turning the text into a number fails and undoes everything
+    check_limit = "" if allow_large_delete else f"""
+    SELECT CAST(CASE WHEN gone * 100 > total * {MAX_DELETE_PCT} THEN 'REFUSED: too many rows of {table_name} would go' ELSE '0' END AS INTEGER)
+    FROM (SELECT COUNT(*) AS gone FROM {target_fqn} WHERE {gone}) g
+    CROSS JOIN (SELECT COUNT(*) AS total FROM {target_fqn} WHERE {in_scope}) t;
+    """
+
     upsert_sql = f"""
     BEGIN;
+    {check_limit}
+    {remove_gone} WHERE {gone};
+
     DELETE FROM {target_fqn}
     WHERE {merge_key} IN (SELECT {merge_key} FROM {stage_fqn});
 
@@ -152,7 +179,7 @@ def publish_gold(df: DataFrame, table_name: str, merge_key: str, partition_cols:
     if partition_cols:
         df = df.repartition(*partition_cols)  # one file per date instead of one per Spark task
     writer = df.write.mode("overwrite").format("parquet").option("compression", "snappy")
-    if partition_cols:
+    if partition_cols and not df.isEmpty():  # an empty table split by date has no files at all, so nobody could read it
         writer = writer.partitionBy(*partition_cols)
     writer.save(out_path)
     sync_gold_catalog(df, table_name, out_path, partition_cols)
@@ -545,6 +572,36 @@ def check_keys(table_name: str, key: str) -> list:
     return [f"{table_name}: {rows - with_key} rows without {key}, {with_key - keys} duplicates"] if rows != keys else []
 
 
+def read_last_run(table_name: str):
+    try:
+        return spark.read.parquet(f"{gold_root}/{table_name}/")
+    except AnalysisException as error:
+        if "PATH_NOT_FOUND" in str(error) or "UNABLE_TO_INFER_SCHEMA" in str(error):
+            return None  # the first run, or an empty folder
+        raise
+
+
+def check_gone_rows(table_name: str, key: str) -> list:
+    """Compares with the last run, and adds the products and stores that are gone as inactive rows."""
+    df, last = built[table_name], read_last_run(table_name)
+    if not allow_large_delete and df.isEmpty():
+        return [f"{table_name}: no rows to load"]
+    if last is None:
+        return []
+    if table_name in KEPT_AS_INACTIVE:
+        # Collected, because the write replaces the files they come from
+        old = [r.asDict() for r in last.join(df, key, "left_anti").select(df.columns).collect()]
+        if old:
+            built[table_name] = df.unionByName(spark.createDataFrame([{**r, "is_active": False} for r in old], df.schema))
+        gone, total, what = sum(1 for r in old if r["is_active"]), last.filter("is_active").count(), "become inactive"
+    else:
+        gone, total, what = last.join(df, key, "left_anti").count(), last.count(), "be deleted"
+    if gone:
+        print(f"[{table_name}] {gone} of {total} rows are gone from the source")
+    too_many = gone * 100 > total * MAX_DELETE_PCT and not allow_large_delete
+    return [f"{table_name}: {gone} of {total} rows would {what}"] if too_many else []
+
+
 def run_tables(tables: list):
     """Builds and checks every table first, and only then writes, so bad data changes nothing."""
     built.clear()
@@ -552,9 +609,12 @@ def run_tables(tables: list):
     for t in tables:
         build, key, _ = GOLD_TABLES[t]
         built[t] = build().persist()  # kept, so the checks, S3 and Redshift do not each compute it again
-        problems += check_keys(t, key)
+        problems += check_keys(t, key) + check_gone_rows(t, key)
     if problems:
-        raise ValueError(f"Nothing was written to Gold. {'; '.join(problems)}")
+        raise ValueError(
+            f"Nothing was written to Gold. {'; '.join(problems)}. The limit is {MAX_DELETE_PCT}% of a table. "
+            "If the source really is this small now, run once with --allow_large_delete true"
+        )
 
     for t in tables:
         _, key, partition_cols = GOLD_TABLES[t]
@@ -573,6 +633,7 @@ if __name__ == "__main__":
         "--tables",
         "--write_redshift",
         "--redshift_conn",
+        "--allow_large_delete",
     ]:
         if flag in sys.argv:
             i = sys.argv.index(flag)
@@ -586,6 +647,7 @@ if __name__ == "__main__":
     tables_arg = extra_args.get("tables", "all").strip().lower()
     write_redshift = extra_args.get("write_redshift", "true").strip().lower() == "true"
     redshift_conn = extra_args.get("redshift_conn", REDSHIFT_CONN_NAME)
+    allow_large_delete = extra_args.get("allow_large_delete", "false").strip().lower() == "true"
 
     sc = SparkContext.getOrCreate()
     glueContext = GlueContext(sc)
