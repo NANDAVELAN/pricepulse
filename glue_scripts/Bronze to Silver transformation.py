@@ -71,6 +71,7 @@ MAY_BE_EMPTY = [
 # These give a fact its date, which must be in gold_dim_date (DATE_START and DATE_END in the Silver to Gold job)
 FACT_DATES = ["order_timestamp", "payment_timestamp", "return_timestamp", "snapshot_timestamp", "observed_at", "effective_timestamp"]
 FIRST_DATE, LAST_DATE = "2024-01-01", "2027-12-31"
+LOWEST_MARGIN_PCT = -999.99
 
 def configure_spark(spark):
     # Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
@@ -189,6 +190,10 @@ def value_problems(col: str, col_type: str) -> list:
     return problems
 
 
+def margin_pct(cost, price):
+    return F.when(price > F.lit(0), F.round(((price - cost) / price) * F.lit(100), 2)).otherwise(F.lit(None))
+
+
 def split_rejects_and_dedupe(
     df: DataFrame,
     pk_col: str,
@@ -201,6 +206,9 @@ def split_rejects_and_dedupe(
     problems = [F.when(F.col(pk_col).isNull(), F.lit(f"null_or_empty_{pk_col}"))]
     for col, col_type in types.items():
         problems += value_problems(col, col_type)
+    if table_name == "products":
+        # Redshift's margin_pct is decimal(5,2). A cost more than ten times the price is a typing mistake
+        problems.append(F.when(margin_pct(typed("unit_cost", MONEY), typed("list_price", MONEY)) < LOWEST_MARGIN_PCT, F.lit("margin_too_low")))
     checked = df.withColumn(
         "reject_reason",
         F.when(F.col("_corrupt_record").isNotNull(), F.lit("corrupt_csv_row")).otherwise(F.concat_ws("; ", *problems)),
@@ -354,11 +362,6 @@ def process_products(silver_root: str) -> DataFrame:
     cost = F.col("unit_cost").cast("decimal(12,2)")
     price = F.col("list_price").cast("decimal(12,2)")
     margin = (price - cost).cast("decimal(12,2)")
-    margin_pct = (
-        F.when(price > F.lit(0), ((price - cost) / price) * F.lit(100))
-        .otherwise(F.lit(None))
-        .try_cast("decimal(7,2)")
-    )
 
     out = df.select(
         F.col("product_id").cast("string"),
@@ -375,7 +378,7 @@ def process_products(silver_root: str) -> DataFrame:
         F.col("is_active").cast("boolean"),
         F.to_timestamp("created_at").alias("created_at"),
         margin.alias("unit_margin"),
-        margin_pct.alias("margin_pct"),
+        margin_pct(cost, price).try_cast("decimal(7,2)").alias("margin_pct"),
         "_ingested_at",
         "_source_file",
         "_run_id",

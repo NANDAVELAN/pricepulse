@@ -1,5 +1,7 @@
 """The Bronze to Silver job on small CSVs, with a local Spark of the same version as Glue 6.0."""
 
+from decimal import Decimal
+
 import pytest
 from conftest import ROWS
 
@@ -163,3 +165,14 @@ def test_an_empty_source_file_does_not_empty_a_silver_table(lake):
     lake.b2s.allow_large_delete = True
     lake.to_silver("payments")
     assert lake.silver("payments") == []
+
+
+def test_a_margin_that_redshift_cannot_store_is_rejected(lake_in_both_modes):
+    lake = lake_in_both_modes
+    lake.b2s.max_reject_pct_reference = 100
+    rows = [{**ROWS["products"][0], "product_id": p, "unit_cost": cost, "list_price": price}
+            for p, cost, price in (("lowest", "1099.99", "100"), ("too low", "1100", "100"), ("far too low", "9999999999", "0.01"), ("free", "70", "0"))]
+    lake.write("products", rows)
+    lake.to_silver("products")
+    assert lake.rejects("products") == {"too low": "margin_too_low", "far too low": "margin_too_low"}
+    assert {r.product_id: r.margin_pct for r in lake.silver("products")} == {"lowest": Decimal("-999.99"), "free": None}
