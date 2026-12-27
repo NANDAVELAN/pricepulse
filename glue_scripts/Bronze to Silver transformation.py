@@ -1,4 +1,6 @@
 import sys
+from datetime import datetime, timezone
+
 import boto3
 from awsglue.utils import getResolvedOptions
 from awsglue.context import GlueContext
@@ -88,6 +90,11 @@ def resolve_tables(selection: str) -> list:
     if unknown or not names:
         raise ValueError(f"--tables has unknown names {unknown}. Use 'all' or names from {ALL_TABLES}")
     return names
+
+
+def get_run_id(job_args: dict) -> str:
+    """Glue's own ID of this run, so a Silver row can be traced to its run and log."""
+    return job_args.get("JOB_RUN_ID") or f"{job_args['JOB_NAME']}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S}"
 
 
 def find_bronze_s3_uri(table_name: str) -> str:
@@ -718,7 +725,7 @@ if __name__ == "__main__":
 
     configure_spark(spark)
 
-    run_id = raw_args["JOB_NAME"]
+    run_id = get_run_id(raw_args)
     s3_client = boto3.client("s3", region_name=REGION)
     silver_root = f"s3://{silver_bucket}/pricepulse/silver"
     selected = resolve_tables(tables_arg)

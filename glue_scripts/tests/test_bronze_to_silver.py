@@ -146,3 +146,9 @@ def test_a_clean_run_clears_the_rejects_of_the_run_before(lake):
 def test_an_unknown_table_name_stops_the_job(lake, tables):
     with pytest.raises(ValueError, match="--tables"):
         lake.b2s.resolve_tables(tables)
+
+
+def test_every_run_has_its_own_run_id(lake):
+    run_id = lake.b2s.get_run_id({"JOB_NAME": "bronze-job", "JOB_RUN_ID": "jr_123"})
+    assert run_id == "jr_123"
+    assert lake.b2s.get_run_id({"JOB_NAME": "bronze-job", "JOB_RUN_ID": None}).startswith("bronze-job-20")  # not started by Glue
