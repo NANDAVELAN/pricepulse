@@ -194,13 +194,20 @@ cd frontend
 npm run build
 ```
 
-The tests use fake AWS clients, so they never contact AWS. The Glue scripts have no automated tests.
+The two Glue jobs have their own tests, which run them on small CSVs with the Spark version of Glue 6.0. They need Docker, but no Java or PySpark on your computer. From the project root:
+
+```powershell
+docker build -t pricepulse-glue-tests glue_scripts/tests
+docker run --rm -v "${PWD}:/repo:ro" pricepulse-glue-tests
+```
+
+All tests use fake AWS clients, so they never contact AWS. GitHub Actions runs them on every push.
 
 ## Project layout
 
 | Path | Contents |
 |---|---|
-| `glue_scripts/` | The two batch Glue jobs |
+| `glue_scripts/` | The two batch Glue jobs and their tests |
 | `lambda_functions/` | Two Lambdas: one sets prices after a sync, one loads POS bills |
 | `ml/` | Trains the price model from Redshift (`pip install -r ml/requirements.txt`, then `python ml/train_price_model.py`) |
 | `deploy/` | Scripts that redeploy the hosted console, and show, stop and start what costs money |
@@ -209,7 +216,7 @@ The tests use fake AWS clients, so they never contact AWS. The Glue scripts have
 | `store-console/frontend/` | React console |
 | `raw_bronze_schema_profile.md` | Profile of the 12 source datasets |
 | `redshift_schema.md` | Warehouse tables, keys and DDL |
-| `context.md` | Design decisions, gotchas and open work |
+| `context.md` | Design decisions and gotchas |
 | `PricePulse_Store_Console.html` | Original single-file design prototype |
 
 The source CSVs are not in the repo.

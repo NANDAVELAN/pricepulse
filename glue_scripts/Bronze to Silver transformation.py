@@ -32,35 +32,10 @@ ALL_TABLES = [
     "price_changes",
 ]
 
-# ==============================================================================
-# GLUE & SPARK INIT
-# ==============================================================================
-raw_args = getResolvedOptions(sys.argv, ["JOB_NAME"])
-optional_keys = ["--bronze_bucket", "--silver_bucket", "--silver_database", "--tables"]
-extra_args = {}
-for key in optional_keys:
-    if key in sys.argv:
-        idx = sys.argv.index(key)
-        if idx + 1 < len(sys.argv):
-            extra_args[key.lstrip("-")] = sys.argv[idx + 1]
-
-bronze_bucket = extra_args.get("bronze_bucket", BRONZE_BUCKET)
-silver_bucket = extra_args.get("silver_bucket", SILVER_BUCKET)
-silver_db = extra_args.get("silver_database", SILVER_DB)
-tables_arg = extra_args.get("tables", "all").strip()
-
-sc = SparkContext.getOrCreate()
-glueContext = GlueContext(sc)
-spark = glueContext.spark_session
-job = Job(glueContext)
-job.init(raw_args["JOB_NAME"], raw_args)
-
-# Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
-spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
-spark.conf.set("spark.sql.session.timeZone", "UTC")
-
-run_id = raw_args["JOB_NAME"]
-s3_client = boto3.client("s3", region_name=REGION)
+def configure_spark(spark):
+    # Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
 
 
 def resolve_tables(selection: str) -> list:
@@ -589,38 +564,60 @@ def process_price_changes(silver_root: str):
 # ==============================================================================
 # MAIN EXECUTION
 # ==============================================================================
-silver_root = f"s3://{silver_bucket}/pricepulse/silver"
-selected = resolve_tables(tables_arg)
+PROCESS = {
+    "stores": process_stores,
+    "suppliers": process_suppliers,
+    "products": process_products,
+    "customers": process_customers,
+    "promotions": process_promotions,
+    "payments": process_payments,
+    "returns": process_returns,
+    "inventory_snapshots": process_inventory_snapshots,
+    "competitor_prices": process_competitor_prices,
+    "price_changes": process_price_changes,
+}
 
-orders_cache = None
-if "orders" in selected:
-    orders_cache = process_orders(silver_root)
 
-for tbl in selected:
-    if tbl == "orders":
-        continue
-    elif tbl == "order_lines":
-        process_order_lines(silver_root, orders_cache)
-    elif tbl == "stores":
-        process_stores(silver_root)
-    elif tbl == "suppliers":
-        process_suppliers(silver_root)
-    elif tbl == "products":
-        process_products(silver_root)
-    elif tbl == "customers":
-        process_customers(silver_root)
-    elif tbl == "promotions":
-        process_promotions(silver_root)
-    elif tbl == "payments":
-        process_payments(silver_root)
-    elif tbl == "returns":
-        process_returns(silver_root)
-    elif tbl == "inventory_snapshots":
-        process_inventory_snapshots(silver_root)
-    elif tbl == "competitor_prices":
-        process_competitor_prices(silver_root)
-    elif tbl == "price_changes":
-        process_price_changes(silver_root)
+def run_tables(selected: list, silver_root: str):
+    orders_cache = None
+    if "orders" in selected:
+        orders_cache = process_orders(silver_root)
 
-print(f"Completed Bronze -> Silver for tables: {selected}")
-job.commit()
+    for tbl in selected:
+        if tbl == "order_lines":
+            process_order_lines(silver_root, orders_cache)
+        elif tbl != "orders":
+            PROCESS[tbl](silver_root)
+
+
+# Glue runs this file as __main__; the tests import it, which starts nothing
+if __name__ == "__main__":
+    raw_args = getResolvedOptions(sys.argv, ["JOB_NAME"])
+    optional_keys = ["--bronze_bucket", "--silver_bucket", "--silver_database", "--tables"]
+    extra_args = {}
+    for key in optional_keys:
+        if key in sys.argv:
+            idx = sys.argv.index(key)
+            if idx + 1 < len(sys.argv):
+                extra_args[key.lstrip("-")] = sys.argv[idx + 1]
+
+    bronze_bucket = extra_args.get("bronze_bucket", BRONZE_BUCKET)
+    silver_bucket = extra_args.get("silver_bucket", SILVER_BUCKET)
+    silver_db = extra_args.get("silver_database", SILVER_DB)
+    tables_arg = extra_args.get("tables", "all").strip()
+
+    sc = SparkContext.getOrCreate()
+    glueContext = GlueContext(sc)
+    spark = glueContext.spark_session
+    job = Job(glueContext)
+    job.init(raw_args["JOB_NAME"], raw_args)
+
+    configure_spark(spark)
+
+    run_id = raw_args["JOB_NAME"]
+    s3_client = boto3.client("s3", region_name=REGION)
+    silver_root = f"s3://{silver_bucket}/pricepulse/silver"
+    selected = resolve_tables(tables_arg)
+    run_tables(selected, silver_root)
+    print(f"Completed Bronze -> Silver for tables: {selected}")
+    job.commit()

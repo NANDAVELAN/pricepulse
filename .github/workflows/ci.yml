@@ -1,4 +1,4 @@
-# Checks every push and pull request: backend tests and the frontend build.
+# Checks every push and pull request: backend tests, Glue job tests, the frontend build and the Terraform code.
 # It uses no AWS access and no secrets: the tests replace AWS with fakes.
 name: CI
 
@@ -24,6 +24,21 @@ jobs:
           cache-dependency-path: store-console/backend/requirements.txt
       - run: pip install -r backend/requirements.txt
       - run: python -m pytest backend/tests -q
+
+  glue-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: glue_scripts/tests
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13" # the same as Glue 6.0
+          cache: pip
+          cache-dependency-path: glue_scripts/tests/requirements.txt
+      - run: pip install -r requirements.txt
+      - run: JAVA_HOME=$JAVA_HOME_17_X64 python -m pytest -q # GitHub's machines come with Java 17
 
   frontend-build:
     runs-on: ubuntu-latest

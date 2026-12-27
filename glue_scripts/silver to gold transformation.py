@@ -44,46 +44,10 @@ FACT_ORDER = [
     "gold_fact_price_changes",
 ]
 
-# ==============================================================================
-# GLUE & SPARK INIT
-# ==============================================================================
-raw_args = getResolvedOptions(sys.argv, ["JOB_NAME"])
-extra_args = {}
-for flag in [
-    "--silver_db",
-    "--gold_db",
-    "--silver_bucket",
-    "--gold_bucket",
-    "--tables",
-    "--write_redshift",
-    "--redshift_conn",
-]:
-    if flag in sys.argv:
-        i = sys.argv.index(flag)
-        if i + 1 < len(sys.argv):
-            extra_args[flag.lstrip("-")] = sys.argv[i + 1]
-
-silver_db = extra_args.get("silver_db", SILVER_DB)
-gold_db = extra_args.get("gold_db", GOLD_DB)
-silver_bucket = extra_args.get("silver_bucket", SILVER_BUCKET)
-gold_bucket = extra_args.get("gold_bucket", GOLD_BUCKET)
-tables_arg = extra_args.get("tables", "all").strip().lower()
-write_redshift = extra_args.get("write_redshift", "true").strip().lower() == "true"
-redshift_conn = extra_args.get("redshift_conn", REDSHIFT_CONN_NAME)
-
-sc = SparkContext.getOrCreate()
-glueContext = GlueContext(sc)
-spark = glueContext.spark_session
-job = Job(glueContext)
-job.init(raw_args["JOB_NAME"], raw_args)
-
-# Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
-spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
-spark.conf.set("spark.sql.session.timeZone", "UTC")
-
-silver_root = f"s3://{silver_bucket}/pricepulse/silver"
-gold_root = f"s3://{gold_bucket}/pricepulse/gold"
-glue_client = boto3.client("glue", region_name=REGION)
+def configure_spark(spark):
+    # Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
 
 
 def sk_expr(col_expr):
@@ -617,25 +581,66 @@ FACT_FUNCS = {
     "gold_fact_price_changes": build_gold_fact_price_changes,
 }
 
-if tables_arg == "dims":
-    for t in DIM_ORDER:
-        DIM_FUNCS[t]()
-elif tables_arg == "facts":
-    for t in FACT_ORDER:
-        FACT_FUNCS[t]()
-elif tables_arg == "all":
-    for t in DIM_ORDER:
-        DIM_FUNCS[t]()
-    for t in FACT_ORDER:
-        FACT_FUNCS[t]()
-else:
-    requested = [x.strip() for x in tables_arg.split(",") if x.strip()]
-    for t in DIM_ORDER:
-        if t in requested:
-            DIM_FUNCS[t]()
-    for t in FACT_ORDER:
-        if t in requested:
-            FACT_FUNCS[t]()
 
-print("Silver -> Gold Galaxy Schema pipeline completed.")
-job.commit()
+def run_tables(tables_arg: str):
+    if tables_arg == "dims":
+        for t in DIM_ORDER:
+            DIM_FUNCS[t]()
+    elif tables_arg == "facts":
+        for t in FACT_ORDER:
+            FACT_FUNCS[t]()
+    elif tables_arg == "all":
+        for t in DIM_ORDER:
+            DIM_FUNCS[t]()
+        for t in FACT_ORDER:
+            FACT_FUNCS[t]()
+    else:
+        requested = [x.strip() for x in tables_arg.split(",") if x.strip()]
+        for t in DIM_ORDER:
+            if t in requested:
+                DIM_FUNCS[t]()
+        for t in FACT_ORDER:
+            if t in requested:
+                FACT_FUNCS[t]()
+
+
+# Glue runs this file as __main__; the tests import it, which starts nothing
+if __name__ == "__main__":
+    raw_args = getResolvedOptions(sys.argv, ["JOB_NAME"])
+    extra_args = {}
+    for flag in [
+        "--silver_db",
+        "--gold_db",
+        "--silver_bucket",
+        "--gold_bucket",
+        "--tables",
+        "--write_redshift",
+        "--redshift_conn",
+    ]:
+        if flag in sys.argv:
+            i = sys.argv.index(flag)
+            if i + 1 < len(sys.argv):
+                extra_args[flag.lstrip("-")] = sys.argv[i + 1]
+
+    silver_db = extra_args.get("silver_db", SILVER_DB)
+    gold_db = extra_args.get("gold_db", GOLD_DB)
+    silver_bucket = extra_args.get("silver_bucket", SILVER_BUCKET)
+    gold_bucket = extra_args.get("gold_bucket", GOLD_BUCKET)
+    tables_arg = extra_args.get("tables", "all").strip().lower()
+    write_redshift = extra_args.get("write_redshift", "true").strip().lower() == "true"
+    redshift_conn = extra_args.get("redshift_conn", REDSHIFT_CONN_NAME)
+
+    sc = SparkContext.getOrCreate()
+    glueContext = GlueContext(sc)
+    spark = glueContext.spark_session
+    job = Job(glueContext)
+    job.init(raw_args["JOB_NAME"], raw_args)
+
+    configure_spark(spark)
+
+    silver_root = f"s3://{silver_bucket}/pricepulse/silver"
+    gold_root = f"s3://{gold_bucket}/pricepulse/gold"
+    glue_client = boto3.client("glue", region_name=REGION)
+    run_tables(tables_arg)
+    print("Silver -> Gold Galaxy Schema pipeline completed.")
+    job.commit()

@@ -158,10 +158,6 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 - **The Lambda's role needs more than queue access.** Its inline policy `pricepulse-price-sync-sqs-sns` allows: receive, delete and read attributes on the queue; `sns:Publish` on the topic; `s3:GetObject` on `price_sync/latest/*`; `s3:ListBucket` on the bucket; and `redshift-data:ListStatements`. Without `s3:ListBucket`, S3 reports a missing status file as AccessDenied instead of not found, and the sync fails.
 - **Some source files have a space before `.csv`,** such as `order_lines .csv`. The job stops if it finds two files for one table.
 
-## Open work
-
-1. Add automated tests for the Glue scripts.
-
 ## Rules for changes
 
 - Never commit `store-console/backend/.env` or AWS account details. `PROJECT_STATE.md` is a local-only file for those.
