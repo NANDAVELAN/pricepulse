@@ -130,3 +130,28 @@ def test_an_empty_table_is_refused(lake):
     lake.s2g.allow_large_delete = True
     lake.to_gold("gold_dim_customers,gold_dim_stores,gold_fact_payments")
     assert lake.gold("gold_fact_payments") == []
+
+
+def test_unknown_ids_stop_the_job_and_never_look_like_a_guest_or_no_promotion(lake):
+    lake.change("products", supplier_id="SUP9")
+    lake.change("orders", customer_id="C9", store_id="ST9", promotion_id="PR9")
+    lake.change("order_lines", product_id="P9", promotion_id="PR9")
+    lake.change("payments", order_id="O9")
+    lake.to_silver()
+    with pytest.raises(ValueError) as error:
+        lake.to_gold()
+    for problem in ("gold_dim_products: 1 of 2 rows have an unknown supplier", "gold_fact_orders: 1 of 3 rows have an unknown customer",
+                    "gold_fact_sales: 1 of 4 rows have an unknown product", "gold_fact_payments: 1 of 1 rows have an unknown store"):
+        assert problem in str(error.value)
+    assert "returns" not in str(error.value)  # R3 has no product, which is allowed
+
+    lake.s2g.max_unknown_pct = lake.s2g.max_unknown_pct_reference = 100
+    lake.to_gold()
+    orders = {r.order_id: (r.customer_sk, r.store_sk, r.promotion_sk) for r in lake.gold("gold_fact_orders")}
+    assert orders["O1"] == (None, None, None)
+    assert orders["O2"][0] == -1 and orders["O2"][2] == 0  # a real guest, and really no promotion
+    sales = {r.order_line_id: (r.customer_sk, r.product_sk, r.store_sk, r.promotion_sk) for r in lake.gold("gold_fact_sales")}
+    assert sales["L1"] == (None, None, None, None)
+    assert sales["L2"][0] == -1 and sales["L2"][3] == 0
+    assert [r.customer_sk for r in lake.gold("gold_fact_payments")] == [None]
+    assert {r.product_id: r.supplier_sk for r in lake.gold("gold_dim_products")}["P1"] is None

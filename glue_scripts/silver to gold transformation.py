@@ -57,6 +57,12 @@ MAX_DELETE_PCT = 10
 allow_large_delete = False
 
 
+# An unknown ID leaves its key empty. The job fails if a larger share of a table has one. Change the limits for one run with
+# --max_unknown_pct (facts) and --max_unknown_pct_reference (the suppliers of the products)
+max_unknown_pct = 1.0
+max_unknown_pct_reference = 0.0
+
+
 def configure_spark(spark):
     # Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
     spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
@@ -66,6 +72,11 @@ def configure_spark(spark):
 def sk_expr(col_expr):
     """Deterministic non-negative BIGINT surrogate key across reruns."""
     return F.pmod(F.xxhash64(F.trim(col_expr)), F.lit(MAX_SK_MOD)).cast("long")
+
+
+def guest_or_customer_sk(is_guest):
+    """-1 for a guest. An unknown customer gets no key, so it is not mistaken for a guest."""
+    return F.when(is_guest, F.lit(-1)).otherwise(F.col("customer_sk")).cast("long")
 
 
 def read_silver_table(name: str) -> DataFrame:
@@ -303,7 +314,7 @@ def build_gold_dim_products() -> DataFrame:
         F.col("product_name").cast("string"),
         F.col("category").cast("string"),
         F.col("brand").cast("string"),
-        F.coalesce(F.col("supplier_sk"), F.lit(-1).cast("long")).alias("supplier_sk"),
+        F.col("supplier_sk").cast("long"),
         F.col("supplier_id").cast("string"),
         F.col("unit_cost").cast("decimal(12,2)"),
         F.col("list_price").cast("decimal(12,2)"),
@@ -336,9 +347,9 @@ def build_gold_fact_orders() -> DataFrame:
     out = df.select(
         F.col("order_id").cast("string"),
         F.date_format(F.col("order_date"), "yyyyMMdd").cast("int").alias("order_date_sk"),
-        F.coalesce(F.col("customer_sk"), F.lit(-1).cast("long")).alias("customer_sk"),
+        guest_or_customer_sk(F.col("is_guest_checkout")).alias("customer_sk"),
         F.col("store_sk").cast("long"),
-        F.coalesce(F.col("promotion_sk"), F.lit(0).cast("long")).alias("promotion_sk"),
+        F.when(F.col("promotion_id").isNull(), F.lit(0)).otherwise(F.col("promotion_sk")).cast("long").alias("promotion_sk"),
         F.col("customer_id").cast("string"),
         F.col("store_id").cast("string"),
         F.col("promotion_id").cast("string"),
@@ -360,7 +371,7 @@ def build_gold_fact_orders() -> DataFrame:
 
 def build_gold_fact_sales() -> DataFrame:
     lines = read_silver_table("order_lines")
-    orders = read_silver_table("orders").select("order_id", "customer_id", "store_id", "order_date")
+    orders = read_silver_table("orders").select("order_id", "customer_id", "store_id", "order_date", "is_guest_checkout")
     cust_sk = read_gold_table("gold_dim_customers").select("customer_id", "customer_sk")
     prod_sk = read_gold_table("gold_dim_products").select("product_id", "product_sk")
     store_sk = read_gold_table("gold_dim_stores").select("store_id", "store_sk")
@@ -380,10 +391,10 @@ def build_gold_fact_sales() -> DataFrame:
         F.col("order_line_id").cast("string"),
         F.col("order_id").cast("string"),
         F.date_format(F.col("effective_order_date"), "yyyyMMdd").cast("int").alias("date_sk"),
-        F.coalesce(F.col("customer_sk"), F.lit(-1).cast("long")).alias("customer_sk"),
+        guest_or_customer_sk(F.col("is_guest_checkout")).alias("customer_sk"),
         F.col("product_sk").cast("long"),
         F.col("store_sk").cast("long"),
-        F.coalesce(F.col("promotion_sk"), F.lit(0).cast("long")).alias("promotion_sk"),
+        F.col("promotion_sk").cast("long"),
         F.col("quantity").cast("int"),
         F.col("unit_price").cast("decimal(12,2)"),
         F.col("discount_amount").cast("decimal(12,2)"),
@@ -395,7 +406,7 @@ def build_gold_fact_sales() -> DataFrame:
 
 def build_gold_fact_payments() -> DataFrame:
     pay = read_silver_table("payments")
-    orders = read_silver_table("orders").select("order_id", "customer_id", "store_id")
+    orders = read_silver_table("orders").select("order_id", "customer_id", "store_id", "is_guest_checkout")
     cust_sk = read_gold_table("gold_dim_customers").select("customer_id", "customer_sk")
     store_sk = read_gold_table("gold_dim_stores").select("store_id", "store_sk")
 
@@ -408,7 +419,7 @@ def build_gold_fact_payments() -> DataFrame:
         F.col("payment_id").cast("string"),
         F.col("order_id").cast("string"),
         F.date_format(F.col("payment_date"), "yyyyMMdd").cast("int").alias("date_sk"),
-        F.coalesce(F.col("customer_sk"), F.lit(-1).cast("long")).alias("customer_sk"),
+        guest_or_customer_sk(F.col("is_guest_checkout")).alias("customer_sk"),
         F.col("store_sk").cast("long"),
         F.col("payment_method").cast("string"),
         F.col("payment_status").cast("string"),
@@ -446,7 +457,7 @@ def build_gold_fact_returns() -> DataFrame:
         F.col("return_id").cast("string"),
         F.col("order_id").cast("string"),
         F.date_format(F.col("return_date"), "yyyyMMdd").cast("int").alias("date_sk"),
-        F.coalesce(F.col("customer_sk"), F.lit(-1).cast("long")).alias("customer_sk"),
+        guest_or_customer_sk(F.col("customer_id").isNull()).alias("customer_sk"),
         F.col("product_sk").cast("long"),
         F.col("store_sk").cast("long"),
         F.col("return_status").cast("string"),
@@ -572,6 +583,23 @@ def check_keys(table_name: str, key: str) -> list:
     return [f"{table_name}: {rows - with_key} rows without {key}, {with_key - keys} duplicates"] if rows != keys else []
 
 
+def check_unknown_ids(table_name: str, key: str) -> list:
+    # A return of an order with several products has no product, because the source does not say which one came back
+    keys = [c for c in built[table_name].columns if c.endswith("_sk") and c != key and (table_name, c) != ("gold_fact_returns", "product_sk")]
+    if not keys:
+        return []
+    rows, *unknown = built[table_name].agg(F.count("*"), *[F.count_if(F.col(c).isNull()) for c in keys]).first()
+    limit = max_unknown_pct if table_name.startswith("gold_fact_") else max_unknown_pct_reference
+    problems = []
+    for column, count in zip(keys, unknown):
+        text = f"{table_name}: {count} of {rows} rows have an unknown {column.removesuffix('_sk')}, the limit is {limit}%"
+        if count:
+            print(text)
+        if count * 100 > limit * rows:
+            problems.append(text)
+    return problems
+
+
 def read_last_run(table_name: str):
     try:
         return spark.read.parquet(f"{gold_root}/{table_name}/")
@@ -585,7 +613,7 @@ def check_gone_rows(table_name: str, key: str) -> list:
     """Compares with the last run, and adds the products and stores that are gone as inactive rows."""
     df, last = built[table_name], read_last_run(table_name)
     if not allow_large_delete and df.isEmpty():
-        return [f"{table_name}: no rows to load"]
+        return [f"{table_name}: no rows to load. If that is right, run once with --allow_large_delete true"]
     if last is None:
         return []
     if table_name in KEPT_AS_INACTIVE:
@@ -599,7 +627,7 @@ def check_gone_rows(table_name: str, key: str) -> list:
     if gone:
         print(f"[{table_name}] {gone} of {total} rows are gone from the source")
     too_many = gone * 100 > total * MAX_DELETE_PCT and not allow_large_delete
-    return [f"{table_name}: {gone} of {total} rows would {what}"] if too_many else []
+    return [f"{table_name}: {gone} of {total} rows would {what}, the limit is {MAX_DELETE_PCT}%. If that is right, run once with --allow_large_delete true"] if too_many else []
 
 
 def run_tables(tables: list):
@@ -609,12 +637,9 @@ def run_tables(tables: list):
     for t in tables:
         build, key, _ = GOLD_TABLES[t]
         built[t] = build().persist()  # kept, so the checks, S3 and Redshift do not each compute it again
-        problems += check_keys(t, key) + check_gone_rows(t, key)
+        problems += check_keys(t, key) + check_unknown_ids(t, key) + check_gone_rows(t, key)
     if problems:
-        raise ValueError(
-            f"Nothing was written to Gold. {'; '.join(problems)}. The limit is {MAX_DELETE_PCT}% of a table. "
-            "If the source really is this small now, run once with --allow_large_delete true"
-        )
+        raise ValueError(f"Nothing was written to Gold. {'; '.join(problems)}")
 
     for t in tables:
         _, key, partition_cols = GOLD_TABLES[t]
@@ -634,6 +659,8 @@ if __name__ == "__main__":
         "--write_redshift",
         "--redshift_conn",
         "--allow_large_delete",
+        "--max_unknown_pct",
+        "--max_unknown_pct_reference",
     ]:
         if flag in sys.argv:
             i = sys.argv.index(flag)
@@ -648,6 +675,8 @@ if __name__ == "__main__":
     write_redshift = extra_args.get("write_redshift", "true").strip().lower() == "true"
     redshift_conn = extra_args.get("redshift_conn", REDSHIFT_CONN_NAME)
     allow_large_delete = extra_args.get("allow_large_delete", "false").strip().lower() == "true"
+    max_unknown_pct = float(extra_args.get("max_unknown_pct", max_unknown_pct))
+    max_unknown_pct_reference = float(extra_args.get("max_unknown_pct_reference", max_unknown_pct_reference))
 
     sc = SparkContext.getOrCreate()
     glueContext = GlueContext(sc)
