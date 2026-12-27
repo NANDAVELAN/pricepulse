@@ -2,7 +2,9 @@
 
 import csv
 import importlib.util
+import sqlite3
 import sys
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -62,6 +64,33 @@ def session():
     spark.stop()
 
 
+class FakeRedshift:
+    """Runs the job's own SQL in SQLite, one statement at a time, as Glue's Redshift connection does."""
+
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.db.create_function("STRICT_INT", 1, int)  # SQLite reads bad text as 0, but Redshift raises an error
+        self.write_dynamic_frame = self
+
+    def from_options(self, frame, connection_type, connection_options, transformation_ctx):
+        stage = connection_options["dbtable"].removeprefix("gold.")
+        columns = ", ".join(frame.columns)
+        self.db.execute(f"CREATE TABLE IF NOT EXISTS {stage.removeprefix('stg_')} ({columns})")
+        self.db.execute(f"DROP TABLE IF EXISTS {stage}")
+        self.db.execute(f"CREATE TABLE {stage} ({columns})")
+        rows = [[float(v) if isinstance(v, Decimal) else v if v is None or isinstance(v, int) else str(v) for v in r] for r in frame.collect()]
+        self.db.executemany(f"INSERT INTO {stage} VALUES ({', '.join('?' * len(frame.columns))})", rows)
+        try:
+            for sql in connection_options["postactions"].split(";"):
+                self.db.execute(sql.replace("gold.", "").replace("CAST(", "STRICT_INT(").replace(" AS INTEGER)", ")")).fetchall()
+        except sqlite3.Error:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def column(self, table, name):
+        return sorted(r[0] for r in self.db.execute(f"SELECT {name} FROM {table}"))
+
+
 class Lake:
     """Bronze, Silver and Gold folders on disk, and the two jobs that fill them."""
 
@@ -80,6 +109,12 @@ class Lake:
         (root / "bronze").mkdir()
         for table in ROWS:
             self.write(table, ROWS[table])
+
+    def connect_redshift(self):
+        self.s2g.glueContext = redshift = FakeRedshift()
+        self.s2g.DynamicFrame = MagicMock(fromDF=lambda df, context, name: df)
+        self.s2g.write_redshift, self.s2g.redshift_conn = True, "test"
+        return redshift
 
     def write(self, table, rows, extra=""):
         with open(self.root / "bronze" / f"{table}.csv", "w", newline="") as f:

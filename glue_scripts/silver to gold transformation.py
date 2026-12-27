@@ -55,24 +55,16 @@ def sk_expr(col_expr):
     return F.pmod(F.xxhash64(F.trim(col_expr)), F.lit(MAX_SK_MOD)).cast("long")
 
 
-def assert_unique(df: DataFrame, key_cols: list, label: str):
-    dups = df.groupBy(*key_cols).count().filter(F.col("count") > 1)
-    if dups.limit(1).count() > 0:
-        raise ValueError(f"Duplicate key detected in {label} on {key_cols}")
-
-
-def assert_no_null_pk(df: DataFrame, pk_col: str, label: str):
-    nulls = df.filter(F.col(pk_col).isNull())
-    if nulls.limit(1).count() > 0:
-        raise ValueError(f"Null PK detected in {label} on {pk_col}")
-
-
 def read_silver_table(name: str) -> DataFrame:
     return spark.read.parquet(f"{silver_root}/{name}/")
 
 
+# {table: rows} for the tables of this run, which are not in S3 yet
+built = {}
+
+
 def read_gold_table(name: str) -> DataFrame:
-    return spark.read.parquet(f"{gold_root}/{name}/")
+    return built[name] if name in built else spark.read.parquet(f"{gold_root}/{name}/")
 
 
 def sync_gold_catalog(df: DataFrame, table_name: str, location: str, partition_cols: list = None):
@@ -165,13 +157,13 @@ def publish_gold(df: DataFrame, table_name: str, merge_key: str, partition_cols:
     writer.save(out_path)
     sync_gold_catalog(df, table_name, out_path, partition_cols)
     upsert_to_redshift(df, table_name, merge_key)
-    print(f"Published {table_name} -> {out_path} (rows={df.count()})")
+    print(f"Published {table_name} -> {out_path}")
 
 
 # ==============================================================================
 # DIMENSIONS
 # ==============================================================================
-def build_gold_dim_date():
+def build_gold_dim_date() -> DataFrame:
     df = spark.sql(
         f"""
         SELECT explode(
@@ -193,15 +185,11 @@ def build_gold_dim_date():
         F.date_format("full_date", "yyyy-MM").cast("string").alias("year_month"),
         F.dayofweek("full_date").isin([1, 7]).cast("boolean").alias("is_weekend"),
     )
-    assert_no_null_pk(out, "date_sk", "gold_dim_date")
-    assert_unique(out, ["date_sk"], "gold_dim_date")
-    publish_gold(out, "gold_dim_date", "date_sk")
+    return out
 
 
-def build_gold_dim_suppliers():
+def build_gold_dim_suppliers() -> DataFrame:
     src = read_silver_table("suppliers")
-    assert_no_null_pk(src, "supplier_id", "suppliers")
-    assert_unique(src, ["supplier_id"], "suppliers")
 
     out = src.select(
         sk_expr(F.col("supplier_id")).alias("supplier_sk"),
@@ -212,14 +200,11 @@ def build_gold_dim_suppliers():
         F.col("payment_terms").cast("string"),
         F.col("is_active").cast("boolean"),
     )
-    assert_unique(out, ["supplier_sk"], "gold_dim_suppliers")
-    publish_gold(out, "gold_dim_suppliers", "supplier_sk")
+    return out
 
 
-def build_gold_dim_customers():
+def build_gold_dim_customers() -> DataFrame:
     src = read_silver_table("customers")
-    assert_no_null_pk(src, "customer_id", "customers")
-    assert_unique(src, ["customer_id"], "customers")
 
     real_df = src.select(
         sk_expr(F.col("customer_id")).alias("customer_sk"),
@@ -237,14 +222,11 @@ def build_gold_dim_customers():
         schema=real_df.schema,
     )
     out = real_df.unionByName(guest_df)
-    assert_unique(out, ["customer_sk"], "gold_dim_customers")
-    publish_gold(out, "gold_dim_customers", "customer_sk")
+    return out
 
 
-def build_gold_dim_stores():
+def build_gold_dim_stores() -> DataFrame:
     src = read_silver_table("stores")
-    assert_no_null_pk(src, "store_id", "stores")
-    assert_unique(src, ["store_id"], "stores")
 
     out = src.select(
         sk_expr(F.col("store_id")).alias("store_sk"),
@@ -257,14 +239,11 @@ def build_gold_dim_stores():
         F.col("timezone").cast("string"),
         F.col("is_active").cast("boolean"),
     )
-    assert_unique(out, ["store_sk"], "gold_dim_stores")
-    publish_gold(out, "gold_dim_stores", "store_sk")
+    return out
 
 
-def build_gold_dim_promotions():
+def build_gold_dim_promotions() -> DataFrame:
     src = read_silver_table("promotions")
-    assert_no_null_pk(src, "promotion_id", "promotions")
-    assert_unique(src, ["promotion_id"], "promotions")
 
     real_df = src.select(
         sk_expr(F.col("promotion_id")).alias("promotion_sk"),
@@ -282,15 +261,12 @@ def build_gold_dim_promotions():
         schema=real_df.schema,
     )
     out = real_df.unionByName(no_promo_df)
-    assert_unique(out, ["promotion_sk"], "gold_dim_promotions")
-    publish_gold(out, "gold_dim_promotions", "promotion_sk")
+    return out
 
 
-def build_gold_dim_products():
+def build_gold_dim_products() -> DataFrame:
     prod = read_silver_table("products")
     sup_sk = read_gold_table("gold_dim_suppliers").select("supplier_id", "supplier_sk")
-    assert_no_null_pk(prod, "product_id", "products")
-    assert_unique(prod, ["product_id"], "products")
 
     joined = prod.join(F.broadcast(sup_sk), on="supplier_id", how="left")
     out = joined.select(
@@ -312,21 +288,17 @@ def build_gold_dim_products():
         F.col("is_active").cast("boolean"),
         F.col("created_at").cast("timestamp"),
     )
-    assert_unique(out, ["product_sk"], "gold_dim_products")
-    publish_gold(out, "gold_dim_products", "product_sk")
+    return out
 
 
 # ==============================================================================
 # FACTS
 # ==============================================================================
-def build_gold_fact_orders():
+def build_gold_fact_orders() -> DataFrame:
     orders = read_silver_table("orders")
     cust_sk = read_gold_table("gold_dim_customers").select("customer_id", "customer_sk")
     store_sk = read_gold_table("gold_dim_stores").select("store_id", "store_sk")
     promo_sk = read_gold_table("gold_dim_promotions").select("promotion_id", "promotion_sk")
-
-    assert_no_null_pk(orders, "order_id", "orders")
-    assert_unique(orders, ["order_id"], "orders")
 
     df = (
         orders.join(F.broadcast(cust_sk), on="customer_id", how="left")
@@ -356,20 +328,16 @@ def build_gold_fact_orders():
         F.col("is_guest_checkout").cast("boolean"),
         F.col("order_date").cast("date"),
     )
-    assert_unique(out, ["order_id"], "gold_fact_orders")
-    publish_gold(out, "gold_fact_orders", "order_id", ["order_date"])
+    return out
 
 
-def build_gold_fact_sales():
+def build_gold_fact_sales() -> DataFrame:
     lines = read_silver_table("order_lines")
     orders = read_silver_table("orders").select("order_id", "customer_id", "store_id", "order_date")
     cust_sk = read_gold_table("gold_dim_customers").select("customer_id", "customer_sk")
     prod_sk = read_gold_table("gold_dim_products").select("product_id", "product_sk")
     store_sk = read_gold_table("gold_dim_stores").select("store_id", "store_sk")
     promo_sk = read_gold_table("gold_dim_promotions").select("promotion_id", "promotion_sk")
-
-    assert_no_null_pk(lines, "order_line_id", "order_lines")
-    assert_unique(lines, ["order_line_id"], "order_lines")
 
     df = (
         lines.join(orders, on="order_id", how="left")
@@ -395,18 +363,14 @@ def build_gold_fact_sales():
         F.col("line_amount").cast("decimal(12,2)"),
         F.col("effective_order_date").cast("date").alias("order_date"),
     )
-    assert_unique(out, ["order_line_id"], "gold_fact_sales")
-    publish_gold(out, "gold_fact_sales", "order_line_id", ["order_date"])
+    return out
 
 
-def build_gold_fact_payments():
+def build_gold_fact_payments() -> DataFrame:
     pay = read_silver_table("payments")
     orders = read_silver_table("orders").select("order_id", "customer_id", "store_id")
     cust_sk = read_gold_table("gold_dim_customers").select("customer_id", "customer_sk")
     store_sk = read_gold_table("gold_dim_stores").select("store_id", "store_sk")
-
-    assert_no_null_pk(pay, "payment_id", "payments")
-    assert_unique(pay, ["payment_id"], "payments")
 
     df = (
         pay.join(orders, on="order_id", how="left")
@@ -426,11 +390,10 @@ def build_gold_fact_payments():
         F.col("payment_timestamp").cast("timestamp"),
         F.col("payment_date").cast("date"),
     )
-    assert_unique(out, ["payment_id"], "gold_fact_payments")
-    publish_gold(out, "gold_fact_payments", "payment_id", ["payment_date"])
+    return out
 
 
-def build_gold_fact_returns():
+def build_gold_fact_returns() -> DataFrame:
     ret = read_silver_table("returns")
     orders = read_silver_table("orders").select("order_id", "store_id")
     # The source does not say which product came back, so only single-product orders can name one
@@ -444,9 +407,6 @@ def build_gold_fact_returns():
     cust_sk = read_gold_table("gold_dim_customers").select("customer_id", "customer_sk")
     prod_sk = read_gold_table("gold_dim_products").select("product_id", "product_sk")
     store_sk = read_gold_table("gold_dim_stores").select("store_id", "store_sk")
-
-    assert_no_null_pk(ret, "return_id", "returns")
-    assert_unique(ret, ["return_id"], "returns")
 
     df = (
         ret.join(orders, on="order_id", how="left")
@@ -468,17 +428,13 @@ def build_gold_fact_returns():
         F.col("return_timestamp").cast("timestamp"),
         F.col("return_date").cast("date"),
     )
-    assert_unique(out, ["return_id"], "gold_fact_returns")
-    publish_gold(out, "gold_fact_returns", "return_id", ["return_date"])
+    return out
 
 
-def build_gold_fact_inventory():
+def build_gold_fact_inventory() -> DataFrame:
     inv = read_silver_table("inventory_snapshots")
     prod_sk = read_gold_table("gold_dim_products").select("product_id", "product_sk")
     store_sk = read_gold_table("gold_dim_stores").select("store_id", "store_sk")
-
-    assert_no_null_pk(inv, "snapshot_id", "inventory_snapshots")
-    assert_unique(inv, ["snapshot_id"], "inventory_snapshots")
 
     df = (
         inv.join(F.broadcast(prod_sk), on="product_id", how="left")
@@ -498,17 +454,13 @@ def build_gold_fact_inventory():
         F.col("is_low_stock").cast("boolean"),
         F.col("snapshot_date").cast("date"),
     )
-    assert_unique(out, ["snapshot_id"], "gold_fact_inventory")
-    publish_gold(out, "gold_fact_inventory", "snapshot_id", ["snapshot_date"])
+    return out
 
 
-def build_gold_fact_competitor():
+def build_gold_fact_competitor() -> DataFrame:
     comp = read_silver_table("competitor_prices")
     prod_sk = read_gold_table("gold_dim_products").select("product_id", "product_sk")
     store_sk = read_gold_table("gold_dim_stores").select("store_id", "store_sk")
-
-    assert_no_null_pk(comp, "observation_id", "competitor_prices")
-    assert_unique(comp, ["observation_id"], "competitor_prices")
 
     df = (
         comp.join(F.broadcast(prod_sk), on="product_id", how="left")
@@ -527,17 +479,13 @@ def build_gold_fact_competitor():
         F.col("observed_at").cast("timestamp"),
         F.col("observation_date").cast("date"),
     )
-    assert_unique(out, ["observation_id"], "gold_fact_competitor")
-    publish_gold(out, "gold_fact_competitor", "observation_id", ["observation_date"])
+    return out
 
 
-def build_gold_fact_price_changes():
+def build_gold_fact_price_changes() -> DataFrame:
     pc = read_silver_table("price_changes")
     prod_sk = read_gold_table("gold_dim_products").select("product_id", "product_sk")
     store_sk = read_gold_table("gold_dim_stores").select("store_id", "store_sk")
-
-    assert_no_null_pk(pc, "price_change_id", "price_changes")
-    assert_unique(pc, ["price_change_id"], "price_changes")
 
     df = (
         pc.join(F.broadcast(prod_sk), on="product_id", how="left")
@@ -555,30 +503,27 @@ def build_gold_fact_price_changes():
         F.col("effective_timestamp").cast("timestamp"),
         F.col("effective_date").cast("date"),
     )
-    assert_unique(out, ["price_change_id"], "gold_fact_price_changes")
-    publish_gold(out, "gold_fact_price_changes", "price_change_id", ["effective_date"])
+    return out
 
 
 # ==============================================================================
 # MAIN RUNNER
 # ==============================================================================
-DIM_FUNCS = {
-    "gold_dim_date": build_gold_dim_date,
-    "gold_dim_suppliers": build_gold_dim_suppliers,
-    "gold_dim_customers": build_gold_dim_customers,
-    "gold_dim_stores": build_gold_dim_stores,
-    "gold_dim_promotions": build_gold_dim_promotions,
-    "gold_dim_products": build_gold_dim_products,
-}
-
-FACT_FUNCS = {
-    "gold_fact_orders": build_gold_fact_orders,
-    "gold_fact_sales": build_gold_fact_sales,
-    "gold_fact_payments": build_gold_fact_payments,
-    "gold_fact_returns": build_gold_fact_returns,
-    "gold_fact_inventory": build_gold_fact_inventory,
-    "gold_fact_competitor": build_gold_fact_competitor,
-    "gold_fact_price_changes": build_gold_fact_price_changes,
+# {table: (builder, key, partition columns)}
+GOLD_TABLES = {
+    "gold_dim_date": (build_gold_dim_date, "date_sk", None),
+    "gold_dim_suppliers": (build_gold_dim_suppliers, "supplier_sk", None),
+    "gold_dim_customers": (build_gold_dim_customers, "customer_sk", None),
+    "gold_dim_stores": (build_gold_dim_stores, "store_sk", None),
+    "gold_dim_promotions": (build_gold_dim_promotions, "promotion_sk", None),
+    "gold_dim_products": (build_gold_dim_products, "product_sk", None),
+    "gold_fact_orders": (build_gold_fact_orders, "order_id", ["order_date"]),
+    "gold_fact_sales": (build_gold_fact_sales, "order_line_id", ["order_date"]),
+    "gold_fact_payments": (build_gold_fact_payments, "payment_id", ["payment_date"]),
+    "gold_fact_returns": (build_gold_fact_returns, "return_id", ["return_date"]),
+    "gold_fact_inventory": (build_gold_fact_inventory, "snapshot_id", ["snapshot_date"]),
+    "gold_fact_competitor": (build_gold_fact_competitor, "observation_id", ["observation_date"]),
+    "gold_fact_price_changes": (build_gold_fact_price_changes, "price_change_id", ["effective_date"]),
 }
 
 
@@ -594,9 +539,26 @@ def resolve_tables(selection: str) -> list:
     return [t for t in groups["all"] if t in names]
 
 
+def check_keys(table_name: str, key: str) -> list:
+    rows, with_key, keys = built[table_name].agg(F.count("*"), F.count(key), F.count_distinct(key)).first()
+    print(f"[{table_name}] {rows} rows")
+    return [f"{table_name}: {rows - with_key} rows without {key}, {with_key - keys} duplicates"] if rows != keys else []
+
+
 def run_tables(tables: list):
+    """Builds and checks every table first, and only then writes, so bad data changes nothing."""
+    built.clear()
+    problems = []
     for t in tables:
-        {**DIM_FUNCS, **FACT_FUNCS}[t]()
+        build, key, _ = GOLD_TABLES[t]
+        built[t] = build().persist()  # kept, so the checks, S3 and Redshift do not each compute it again
+        problems += check_keys(t, key)
+    if problems:
+        raise ValueError(f"Nothing was written to Gold. {'; '.join(problems)}")
+
+    for t in tables:
+        _, key, partition_cols = GOLD_TABLES[t]
+        publish_gold(built[t], t, key, partition_cols)
 
 
 # Glue runs this file as __main__; the tests import it, which starts nothing
