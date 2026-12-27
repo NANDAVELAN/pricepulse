@@ -13,7 +13,7 @@ Background for anyone, human or AI assistant, picking up this project. The [READ
 | Undo of a price sync | Working; tested live on 2026-12-15: a sync changed 44 of 50 prices, Undo restored all of them, and a second Undo was refused |
 | Price model (`ml/`) | Used by every price sync; retrained by hand |
 | Hosted console (EC2, CloudFront, Cognito) | Deployed on 2026-12-15, and redeployed that day with POS bills in the overview, sales and stock; see [docs/deployment.md](docs/deployment.md). **Sync prices** is off there |
-| Infrastructure as code | None; everything was created in the AWS Console or with the AWS CLI |
+| Infrastructure as code | Terraform covers only the two price sync queues ([infra/](infra/README.md)); everything else was created in the AWS Console or with the AWS CLI |
 
 ## Architecture
 
@@ -66,6 +66,31 @@ Competitor price sync
 The hosted console has its own resources, listed in [docs/deployment.md](docs/deployment.md#resources).
 
 Not listed: Redshift Serverless, which Glue reaches through a JDBC connection, and the batch pipeline's two Glue jobs and its state machine. Account IDs and full ARNs are kept in the owner's local notes.
+
+## How the batch jobs protect the data
+
+Both jobs build and check every table first, and write only if all checks pass. **They assume that every source file is a full extract**, not just the new rows: a row that is missing from a file counts as deleted.
+
+| Job | Check | If it fails |
+|---|---|---|
+| Bronze to Silver | Wrong number of columns, bad number, date or true/false value, negative amount, missing ID, missing amount, fact date outside 2024 to 2027, margin below -999.99% | The row goes to `_rejects/<table>/` in Silver with its reasons |
+| Bronze to Silver | Rejected rows: none for products, stores, suppliers and promotions; at most 1% for other tables | The job stops |
+| Both | A table with no rows | The job stops |
+| Silver to Gold | Each key is present and unique; row counts and the main totals equal Silver | The job stops |
+| Silver to Gold | Unknown IDs: no product with an unknown supplier; at most 1% per key in a fact table | The job stops. Below the limit the row loads with an empty key |
+| Silver to Gold | At most 10% of a table would be deleted (for products and stores: become inactive) | The job stops. Redshift checks the same limit again, in the transaction that loads the table |
+
+Guest checkouts (`customer_sk = -1`) and returns with no product still load. Each run logs the rows read, written, rejected and deduplicated.
+
+These job arguments change a limit for one run:
+
+| Argument | Job | Default |
+|---|---|---|
+| `--max_reject_pct`, `--max_reject_pct_reference` | Bronze to Silver | 1, 0 |
+| `--max_unknown_pct`, `--max_unknown_pct_reference` | Silver to Gold | 1, 0 |
+| `--allow_large_delete true` | Both | false |
+
+**If a job dies while it writes**, the table it was writing can be empty or incomplete, and the tables after it are still from the run before. S3 cannot swap a whole folder at once. Run the same job again: it rebuilds everything. Do not start Silver to Gold after a failed Bronze to Silver run. Each Redshift table changes in one transaction, so it is either old or new, never half.
 
 ## How checkout works in AWS mode
 
@@ -128,6 +153,8 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 - **Cognito users get no AWS access.** They can only call the app, and the server's role reads Redshift. A stolen login cannot reach the data directly.
 - **The login check covers the whole app, not single routes** (`dependencies` in `main.py`), so a new route is protected by default. Only `/api/health` is open.
 - **A queue sits between the app and the Lambda.** The message is kept until the Lambda finishes, so a short failure is retried without crawling again.
+- **Dates in fact tables are Indian dates, and times are UTC.** Older price sync rows still have the UTC date, which is one day early for changes made between 00:00 and 05:30.
+- **The chat cannot read customer names,** because the question and the query results go to an LLM provider outside the project.
 - **Undo adds reverse rows** instead of deleting, so the price history stays complete.
 - **The product names are real; the costs, stock, customers and sales are simulated.**
 - **One bill calculation.** Both modes share `billing.py` so totals cannot drift apart.
@@ -135,10 +162,12 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 - **Server clock only.** Bill times never come from the browser.
 - **GST per line.** Each line is taxed at the product's `tax_rate`, after its share of the discount. `computeBillPreview` in `billing.js` repeats the same steps for the screen, so change both together.
 - **Unknown returned products stay empty.** The source names only the order, so `gold_fact_returns.product_sk` is filled only for single-product orders.
-- **Batch jobs replace whole tables** (`static` overwrite). The POS loader replaces only the days it touched.
+- **Batch jobs replace whole tables in S3** (`static` overwrite). In Redshift they replace their own rows and delete the ones that are gone from the source, but never the rows of the price sync (`SYNC-`, `UNDO-` and `WEB-` IDs), which are only in Redshift. The POS loader replaces only the days it touched.
+- **Products and stores are never deleted.** If one is gone from the source, it becomes inactive, so old sales keep its name and the console stops selling it.
+- **An unknown ID is not a guest.** `customer_sk = -1` is always a guest checkout and `promotion_sk = 0` always means no promotion. An empty key means that the ID was not found.
 - **POS bills have no Silver copy.** Every value is checked in the Lambda, and Bronze keeps the original files.
 - **Invoice suffix**, such as `INV-S001-000124-9F3A1C`. The number comes from counting `gold_fact_orders`, which POS bills never enter, so it does not advance. The suffix keeps each invoice unique.
-- **Separate POS tables.** Bills go to `gold_fact_pos_bills` and `gold_fact_pos_bill_lines`, not the batch fact tables, because a batch run replaces those. `AwsStoreService` adds both together for sales, and subtracts bills made after the latest stock count from the stock.
+- **Separate POS tables.** Bills go to `gold_fact_pos_bills` and `gold_fact_pos_bill_lines`, not the batch fact tables, because a batch run would delete them there. `AwsStoreService` adds both together for sales, and subtracts bills made after the latest stock count from the stock.
 
 ## Gotchas
 
