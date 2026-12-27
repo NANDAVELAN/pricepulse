@@ -32,6 +32,42 @@ ALL_TABLES = [
     "price_changes",
 ]
 
+# The job fails if a larger share of a table's rows is rejected. Change them for one run with
+# --max_reject_pct and --max_reject_pct_reference
+max_reject_pct = 1.0
+max_reject_pct_reference = 0.0
+REFERENCE_TABLES = ["stores", "suppliers", "products", "promotions"]
+
+# Every value that is not plain text. A value that does not fit its type is rejected, and so is a number below 0
+MONEY = "decimal(12,2)"
+COLUMN_TYPES = {
+    "stores": {"opened_date": "date", "is_active": "boolean"},
+    "suppliers": {"lead_time_days": "int", "active": "boolean"},
+    "products": {"unit_cost": MONEY, "list_price": MONEY, "tax_rate": "decimal(5,4)", "is_active": "boolean", "created_at": "timestamp"},
+    "customers": {"signup_date": "date", "is_active": "boolean"},
+    "promotions": {"discount_value": MONEY, "start_date": "date", "end_date": "date"},
+    "orders": {
+        "order_timestamp": "timestamp", "subtotal": MONEY, "tax_amount": MONEY, "shipping_amount": MONEY,
+        "total_amount": MONEY, "updated_at": "timestamp",
+    },
+    "order_lines": {
+        "line_number": "int", "quantity": "int", "unit_price": MONEY, "discount_amount": MONEY,
+        "line_amount": MONEY, "source_updated_at": "timestamp",
+    },
+    "payments": {"amount": MONEY, "payment_timestamp": "timestamp"},
+    "returns": {"return_timestamp": "timestamp", "refund_amount": MONEY},
+    "inventory_snapshots": {"snapshot_timestamp": "timestamp", "on_hand_qty": "int", "reserved_qty": "int", "reorder_point": "int"},
+    "competitor_prices": {"observed_at": "timestamp", "competitor_price": MONEY},
+    "price_changes": {"old_price": MONEY, "new_price": MONEY, "effective_timestamp": "timestamp"},
+}
+# These may be empty: no sales, stock or price figure depends on them
+MAY_BE_EMPTY = [
+    "opened_date", "lead_time_days", "created_at", "signup_date", "discount_value", "start_date", "end_date", "updated_at", "line_number",
+]
+# These give a fact its date, which must be in gold_dim_date (DATE_START and DATE_END in the Silver to Gold job)
+FACT_DATES = ["order_timestamp", "payment_timestamp", "return_timestamp", "snapshot_timestamp", "observed_at", "effective_timestamp"]
+FIRST_DATE, LAST_DATE = "2024-01-01", "2027-12-31"
+
 def configure_spark(spark):
     # Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
     spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
@@ -114,6 +150,28 @@ def read_bronze_csv(table_name: str, expected_cols: list) -> DataFrame:
     return df
 
 
+def typed(col: str, col_type: str):
+    """The value as its real type, or NULL if it does not fit. try_cast does the same with ANSI mode on or off."""
+    value = F.col(col)
+    if col_type in ("date", "timestamp"):
+        # A cast alone would also read "2026" and "10:30" as dates
+        value = F.when(value.rlike(r"^\d{4}-\d{2}-\d{2}" + ("$" if col_type == "date" else "([T ].+)?$")), value)
+    return value.try_cast(col_type)
+
+
+def value_problems(col: str, col_type: str) -> list:
+    value = typed(col, col_type)
+    problems = [F.when(F.col(col).isNotNull() & value.isNull(), F.lit(f"invalid_{col}"))]
+    if col not in MAY_BE_EMPTY:
+        problems.append(F.when(F.col(col).isNull(), F.lit(f"null_or_empty_{col}")))
+    if col in FACT_DATES:
+        day = F.to_date(F.from_utc_timestamp(value, DEFAULT_TZ))
+        problems.append(F.when(~day.between(F.lit(FIRST_DATE).cast("date"), F.lit(LAST_DATE).cast("date")), F.lit(f"out_of_range_{col}")))
+    elif col_type not in ("date", "timestamp", "boolean"):
+        problems.append(F.when(value < 0, F.lit(f"negative_{col}")))
+    return problems
+
+
 def split_rejects_and_dedupe(
     df: DataFrame,
     pk_col: str,
@@ -121,31 +179,37 @@ def split_rejects_and_dedupe(
     table_name: str,
     silver_root: str,
 ) -> DataFrame:
-    bad_cond = F.col("_corrupt_record").isNotNull() | F.col(pk_col).isNull()
-    rejects_df = df.filter(bad_cond).withColumn(
+    """Saves the bad rows with a reason, and returns the good ones with real types, one row per key."""
+    types = COLUMN_TYPES[table_name]
+    problems = [F.when(F.col(pk_col).isNull(), F.lit(f"null_or_empty_{pk_col}"))]
+    for col, col_type in types.items():
+        problems += value_problems(col, col_type)
+    checked = df.withColumn(
         "reject_reason",
-        F.concat_ws(
-            "; ",
-            F.when(F.col("_corrupt_record").isNotNull(), F.lit("corrupt_csv_row")),
-            F.when(F.col(pk_col).isNull(), F.lit(f"null_or_empty_{pk_col}")),
-        ),
+        F.when(F.col("_corrupt_record").isNotNull(), F.lit("corrupt_csv_row")).otherwise(F.concat_ws("; ", *problems)),
     )
+    is_bad = F.col("reject_reason") != ""
+
     # Written even when empty, so the folder always describes the latest run
-    rejects_df.write.mode("overwrite").format("parquet").option("compression", "snappy").save(
+    checked.filter(is_bad).write.mode("overwrite").format("parquet").option("compression", "snappy").save(
         f"{silver_root}/_rejects/{table_name}/"
     )
+    read, rejected, written = checked.agg(
+        F.count("*"), F.count_if(is_bad), F.count_distinct(F.when(~is_bad, F.col(pk_col)))
+    ).first()
+    print(f"[{table_name}] read {read}, written {written}, rejected {rejected}, deduplicated {read - rejected - written}")
+    limit = max_reject_pct_reference if table_name in REFERENCE_TABLES else max_reject_pct
+    if rejected * 100 > limit * read:
+        raise ValueError(f"{table_name}: {rejected} of {read} rows rejected, the limit is {limit}%. See {silver_root}/_rejects/{table_name}/")
 
-    clean_df = df.filter(~bad_cond)
+    # After the checks, so a bad new row cannot replace a good older one
+    clean_df = checked.filter(~is_bad).drop("reject_reason", "_corrupt_record").withColumns({c: typed(c, t) for c, t in types.items()})
     order_exprs = [F.col(c).desc_nulls_last() for c in order_cols] + [
         F.col("_source_file").desc(),
         F.xxhash64("*").desc(),
     ]
     w = Window.partitionBy(pk_col).orderBy(*order_exprs)
-    return (
-        clean_df.withColumn("_rn", F.row_number().over(w))
-        .filter(F.col("_rn") == 1)
-        .drop("_rn", "_corrupt_record")
-    )
+    return clean_df.withColumn("_rn", F.row_number().over(w)).filter(F.col("_rn") == 1).drop("_rn")
 
 
 def sync_catalog_table(df: DataFrame, table_name: str, location: str, partition_cols: list):
@@ -266,7 +330,7 @@ def process_products(silver_root: str):
     margin_pct = (
         F.when(price > F.lit(0), ((price - cost) / price) * F.lit(100))
         .otherwise(F.lit(None))
-        .cast("decimal(7,2)")
+        .try_cast("decimal(7,2)")
     )
 
     out = df.select(
@@ -351,7 +415,7 @@ def process_orders(silver_root: str) -> DataFrame:
     tax = F.col("tax_amount").cast("decimal(12,2)")
     shipping = F.col("shipping_amount").cast("decimal(12,2)")
     billed_total = F.col("total_amount").cast("decimal(12,2)")
-    recalc_total = (subtotal + tax + shipping).cast("decimal(12,2)")
+    recalc_total = (subtotal + tax + shipping).try_cast("decimal(12,2)")
 
     out = df.select(
         F.col("order_id").cast("string"),
@@ -595,7 +659,7 @@ def run_tables(selected: list, silver_root: str):
 # Glue runs this file as __main__; the tests import it, which starts nothing
 if __name__ == "__main__":
     raw_args = getResolvedOptions(sys.argv, ["JOB_NAME"])
-    optional_keys = ["--bronze_bucket", "--silver_bucket", "--silver_database", "--tables"]
+    optional_keys = ["--bronze_bucket", "--silver_bucket", "--silver_database", "--tables", "--max_reject_pct", "--max_reject_pct_reference"]
     extra_args = {}
     for key in optional_keys:
         if key in sys.argv:
@@ -607,6 +671,8 @@ if __name__ == "__main__":
     silver_bucket = extra_args.get("silver_bucket", SILVER_BUCKET)
     silver_db = extra_args.get("silver_database", SILVER_DB)
     tables_arg = extra_args.get("tables", "all").strip()
+    max_reject_pct = float(extra_args.get("max_reject_pct", max_reject_pct))
+    max_reject_pct_reference = float(extra_args.get("max_reject_pct_reference", max_reject_pct_reference))
 
     sc = SparkContext.getOrCreate()
     glueContext = GlueContext(sc)

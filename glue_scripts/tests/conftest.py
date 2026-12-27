@@ -109,4 +109,12 @@ class Lake:
 
 @pytest.fixture
 def lake(session, tmp_path):
+    session.conf.set("spark.sql.ansi.enabled", "true")  # the default in Glue 6.0
     return Lake(session, tmp_path)
+
+
+@pytest.fixture(params=["true", "false"], ids=["ansi_on", "ansi_off"])
+def lake_in_both_modes(request, lake):
+    """Strict casts are on in Glue 6.0 and off in older versions. The job must do the same in both."""
+    lake.spark.conf.set("spark.sql.ansi.enabled", request.param)
+    return lake

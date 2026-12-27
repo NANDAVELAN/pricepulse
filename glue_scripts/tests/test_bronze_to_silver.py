@@ -1,9 +1,11 @@
 """The Bronze to Silver job on small CSVs, with a local Spark of the same version as Glue 6.0."""
 
+import pytest
 from conftest import ROWS
 
 
-def test_clean_rows_reach_silver_and_guests_are_kept(lake):
+def test_clean_rows_reach_silver_and_guests_are_kept(lake_in_both_modes):
+    lake = lake_in_both_modes
     lake.to_silver()
     for table, rows in ROWS.items():
         assert len(lake.silver(table)) == len(rows), table
@@ -19,6 +21,7 @@ def test_a_repeated_id_keeps_the_newest_row(lake):
 
 
 def test_a_row_with_too_few_columns_is_rejected_and_not_lost(lake):
+    lake.b2s.max_reject_pct = 100
     lake.write("payments", ROWS["payments"], extra="PAY9,O2,UPI\n")
     lake.to_silver("payments")
     assert [r.payment_id for r in lake.silver("payments")] == ["PAY1"]
@@ -30,3 +33,78 @@ def test_unused_columns_do_not_hide_a_broken_row(lake):
     lake.write("payments", ROWS["payments"], extra="PAY9,O2,UPI\n")
     raw = lake.b2s.read_bronze_csv("payments", [])
     assert raw.filter("_corrupt_record IS NOT NULL OR payment_id IS NULL").limit(1).count() == 1
+
+
+BAD_VALUES = {
+    "order_lines": [("quantity", "two", "invalid_quantity"), ("quantity", "2.5", "invalid_quantity"), ("quantity", "-5", "negative_quantity"),
+                    ("quantity", "", "null_or_empty_quantity"), ("unit_price", "abc", "invalid_unit_price"),
+                    ("line_amount", "99999999999999", "invalid_line_amount")],
+    "orders": [("order_timestamp", "2026-13-45", "invalid_order_timestamp"), ("order_timestamp", "10:30", "invalid_order_timestamp"),
+               ("order_timestamp", "2099-01-01T00:00:00+00:00", "out_of_range_order_timestamp")],
+    "customers": [("signup_date", "31/12/2025", "invalid_signup_date"), ("signup_date", "2025", "invalid_signup_date")],
+    "products": [("list_price", "-100", "negative_list_price"), ("is_active", "maybe", "invalid_is_active")],
+}
+
+
+@pytest.mark.parametrize("table", BAD_VALUES)
+def test_bad_values_are_rejected_with_a_reason(lake_in_both_modes, table):
+    lake = lake_in_both_modes
+    lake.b2s.max_reject_pct = lake.b2s.max_reject_pct_reference = 100
+    good = ROWS[table][0]
+    key = next(iter(good))
+    bad = [{**good, key: f"BAD{n}", column: value} for n, (column, value, _) in enumerate(BAD_VALUES[table])]
+    lake.write(table, [good, *bad])
+    lake.to_silver("orders,order_lines" if table == "order_lines" else table)
+    assert lake.rejects(table) == {f"BAD{n}": reason for n, (_, _, reason) in enumerate(BAD_VALUES[table])}
+    assert [r[key] for r in lake.silver(table)] == [good[key]]
+
+
+def test_empty_optional_values_are_kept(lake):
+    lake.change("customers", signup_date="")
+    lake.change("orders", promotion_id="", updated_at="")
+    lake.to_silver("customers,orders")
+    assert lake.rejects("customers") == lake.rejects("orders") == {}
+
+
+def test_a_bad_newer_row_does_not_replace_a_good_older_one(lake):
+    lake.b2s.max_reject_pct = 100
+    old = ROWS["order_lines"][0]
+    lake.write("order_lines", [{**old, "quantity": "two", "source_updated_at": "2026-01-06T05:00:00+00:00"}, old])
+    lake.to_silver("orders,order_lines")
+    assert [r.quantity for r in lake.silver("order_lines")] == [2]
+
+
+def payments(bad):
+    """100 payments, some of them with a bad amount."""
+    return [{**ROWS["payments"][0], "payment_id": f"PAY{n}", "amount": "abc" if n < bad else "210"} for n in range(100)]
+
+
+def test_a_transaction_table_may_lose_one_percent(lake):
+    lake.write("payments", payments(bad=1))
+    lake.to_silver("payments")
+    assert len(lake.silver("payments")) == 99
+    lake.write("payments", payments(bad=2))
+    with pytest.raises(ValueError, match="payments: 2 of 100 rows rejected"):
+        lake.to_silver("payments")
+    assert len(lake.rejects("payments")) == 2  # kept, so you can see why it failed
+    lake.b2s.max_reject_pct = 2
+    lake.to_silver("payments")
+    assert len(lake.silver("payments")) == 98
+
+
+def test_a_reference_table_may_lose_nothing(lake):
+    good = ROWS["suppliers"][0]
+    lake.write("suppliers", [{**good, "supplier_id": f"SUP{n}", "active": "maybe" if n == 0 else "true"} for n in range(200)])
+    with pytest.raises(ValueError, match="suppliers: 1 of 200 rows rejected"):
+        lake.to_silver("suppliers")
+    lake.b2s.max_reject_pct_reference = 1
+    lake.to_silver("suppliers")
+    assert len(lake.silver("suppliers")) == 199
+
+
+def test_row_counts_are_logged(lake, capsys):
+    lake.b2s.max_reject_pct = 100
+    lines = ROWS["order_lines"]
+    lake.write("order_lines", [*lines, lines[0], {**lines[0], "order_line_id": "L9", "quantity": "two"}])
+    lake.to_silver("orders,order_lines")
+    assert "[order_lines] read 6, written 4, rejected 1, deduplicated 1" in capsys.readouterr().out
