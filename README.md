@@ -55,7 +55,7 @@ flowchart LR
     R -->|Redshift Data API| API
 ```
 
-Step Functions runs the two batch Glue jobs. POS bills have no Silver copy: the loader Lambda writes Redshift, and Redshift writes the Gold files. [context.md](context.md#architecture) lists each AWS resource and explains both flows step by step. The [POS route page](diagrams/kinesis_firehose_route.html) explains the bill flow in plain words. A [larger diagram](diagrams/pipeline2.png) shows the same flows with resource names; edit [its HTML source](diagrams/pipeline2.html) to change it.
+Step Functions runs the two batch Glue jobs. They reject bad rows with a reason, and stop before writing if too many are bad; see [context.md](context.md#how-the-batch-jobs-protect-the-data). POS bills have no Silver copy: the loader Lambda writes Redshift, and Redshift writes the Gold files. [context.md](context.md#architecture) lists each AWS resource and explains both flows step by step. The [POS route page](diagrams/kinesis_firehose_route.html) explains the bill flow in plain words. A [larger diagram](diagrams/pipeline2.png) shows the same flows with resource names; edit [its HTML source](diagrams/pipeline2.html) to change it.
 
 ### The parts, end to end
 
@@ -154,7 +154,7 @@ In Git Bash on Windows, use `./start.sh --mode mock`.
 
 ### Use live AWS data
 
-1. Deploy the AWS resources in the architecture above. This repo has no infrastructure-as-code, so they must be created by hand.
+1. Deploy the AWS resources in the architecture above. Terraform in [infra/](infra/README.md) covers only the two price sync queues; create the rest by hand.
 2. In `store-console/backend/.env`, set `DATA_MODE=aws`, `FIREHOSE_STREAM_NAME` (for billing) and `PRICE_SYNC_QUEUE_URL` (for price sync). For chat, also set `BEDROCK_MODEL_ID` (uses your AWS login), `HF_TOKEN` or `OPENROUTER_API_KEY`.
 3. Run `.\start.ps1`. It opens `aws login` if your session has expired.
 
@@ -194,22 +194,31 @@ cd frontend
 npm run build
 ```
 
-The tests use fake AWS clients, so they never contact AWS. The Glue scripts have no automated tests.
+The two Glue jobs have their own tests, which run them on small CSVs with the Spark version of Glue 6.0. They need Docker, but no Java or PySpark on your computer. From the project root:
+
+```powershell
+docker build -t pricepulse-glue-tests glue_scripts/tests
+docker run --rm -v "${PWD}:/repo:ro" pricepulse-glue-tests
+```
+
+All tests use fake AWS clients, so they never contact AWS. GitHub Actions runs them on every push.
 
 ## Project layout
 
 | Path | Contents |
 |---|---|
-| `glue_scripts/` | The two batch Glue jobs |
+| `glue_scripts/` | The two batch Glue jobs and their tests |
 | `lambda_functions/` | Two Lambdas: one sets prices after a sync, one loads POS bills |
 | `ml/` | Trains the price model from Redshift (`pip install -r ml/requirements.txt`, then `python ml/train_price_model.py`) |
 | `deploy/` | Scripts that redeploy the hosted console, and show, stop and start what costs money |
+| `infra/` | Terraform for the two price sync queues |
+| `.github/workflows/` | The tests that run on every push |
 | `docs/deployment.md` | How the hosted console works and how to run it |
 | `store-console/backend/` | FastAPI app, with mock and AWS modes |
 | `store-console/frontend/` | React console |
 | `raw_bronze_schema_profile.md` | Profile of the 12 source datasets |
 | `redshift_schema.md` | Warehouse tables, keys and DDL |
-| `context.md` | Design decisions, gotchas and open work |
+| `context.md` | Design decisions and gotchas |
 | `PricePulse_Store_Console.html` | Original single-file design prototype |
 
 The source CSVs are not in the repo.

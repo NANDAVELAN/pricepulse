@@ -1,0 +1,3 @@
+# Same Spark as Glue 6.0. boto3 and awsglue are left out on purpose: conftest.py replaces them, so no test can reach AWS
+pyspark==4.1.1
+pytest==9.2.0

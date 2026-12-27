@@ -1,4 +1,6 @@
 import sys
+from datetime import datetime, timezone
+
 import boto3
 from awsglue.utils import getResolvedOptions
 from awsglue.context import GlueContext
@@ -32,41 +34,70 @@ ALL_TABLES = [
     "price_changes",
 ]
 
-# ==============================================================================
-# GLUE & SPARK INIT
-# ==============================================================================
-raw_args = getResolvedOptions(sys.argv, ["JOB_NAME"])
-optional_keys = ["--bronze_bucket", "--silver_bucket", "--silver_database", "--tables"]
-extra_args = {}
-for key in optional_keys:
-    if key in sys.argv:
-        idx = sys.argv.index(key)
-        if idx + 1 < len(sys.argv):
-            extra_args[key.lstrip("-")] = sys.argv[idx + 1]
+# The job fails if a larger share of a table's rows is rejected. Change them for one run with
+# --max_reject_pct and --max_reject_pct_reference
+max_reject_pct = 1.0
+max_reject_pct_reference = 0.0
+# A table with no rows is more likely a broken file than a real change. Allow it for one run with --allow_large_delete true
+allow_large_delete = False
+REFERENCE_TABLES = ["stores", "suppliers", "products", "promotions"]
 
-bronze_bucket = extra_args.get("bronze_bucket", BRONZE_BUCKET)
-silver_bucket = extra_args.get("silver_bucket", SILVER_BUCKET)
-silver_db = extra_args.get("silver_database", SILVER_DB)
-tables_arg = extra_args.get("tables", "all").strip()
+# Every value that is not plain text. A value that does not fit its type is rejected, and so is a number below 0
+MONEY = "decimal(12,2)"
+COLUMN_TYPES = {
+    "stores": {"opened_date": "date", "is_active": "boolean"},
+    "suppliers": {"lead_time_days": "int", "active": "boolean"},
+    "products": {"unit_cost": MONEY, "list_price": MONEY, "tax_rate": "decimal(5,4)", "is_active": "boolean", "created_at": "timestamp"},
+    "customers": {"signup_date": "date", "is_active": "boolean"},
+    "promotions": {"discount_value": MONEY, "start_date": "date", "end_date": "date"},
+    "orders": {
+        "order_timestamp": "timestamp", "subtotal": MONEY, "tax_amount": MONEY, "shipping_amount": MONEY,
+        "total_amount": MONEY, "updated_at": "timestamp",
+    },
+    "order_lines": {
+        "line_number": "int", "quantity": "int", "unit_price": MONEY, "discount_amount": MONEY,
+        "line_amount": MONEY, "source_updated_at": "timestamp",
+    },
+    "payments": {"amount": MONEY, "payment_timestamp": "timestamp"},
+    "returns": {"return_timestamp": "timestamp", "refund_amount": MONEY},
+    "inventory_snapshots": {"snapshot_timestamp": "timestamp", "on_hand_qty": "int", "reserved_qty": "int", "reorder_point": "int"},
+    "competitor_prices": {"observed_at": "timestamp", "competitor_price": MONEY},
+    "price_changes": {"old_price": MONEY, "new_price": MONEY, "effective_timestamp": "timestamp"},
+}
+# These may be empty: no sales, stock or price figure depends on them
+MAY_BE_EMPTY = [
+    "opened_date", "lead_time_days", "created_at", "signup_date", "discount_value", "start_date", "end_date", "updated_at", "line_number",
+]
+# These give a fact its date, which must be in gold_dim_date (DATE_START and DATE_END in the Silver to Gold job)
+FACT_DATES = ["order_timestamp", "payment_timestamp", "return_timestamp", "snapshot_timestamp", "observed_at", "effective_timestamp"]
+FIRST_DATE, LAST_DATE = "2024-01-01", "2027-12-31"
+LOWEST_MARGIN_PCT = -999.99
 
-sc = SparkContext.getOrCreate()
-glueContext = GlueContext(sc)
-spark = glueContext.spark_session
-job = Job(glueContext)
-job.init(raw_args["JOB_NAME"], raw_args)
+def configure_spark(spark):
+    # Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    # Otherwise Spark reads only the columns a query needs, and a count does not notice rows with too few columns
+    spark.conf.set("spark.sql.csv.parser.columnPruning.enabled", "false")
 
-# Every run rebuilds whole tables, so replace all date folders; "dynamic" would leave stale copies behind
-spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
-spark.conf.set("spark.sql.session.timeZone", "UTC")
 
-run_id = raw_args["JOB_NAME"]
-s3_client = boto3.client("s3", region_name=REGION)
+# {table: (rows read, rejected, written)} for this run
+row_counts = {}
 
 
 def resolve_tables(selection: str) -> list:
     if not selection or selection.lower() == "all":
         return ALL_TABLES
-    return [t.strip() for t in selection.split(",") if t.strip() in ALL_TABLES]
+    names = [t.strip() for t in selection.split(",") if t.strip()]
+    unknown = [t for t in names if t not in ALL_TABLES]
+    if unknown or not names:
+        raise ValueError(f"--tables has unknown names {unknown}. Use 'all' or names from {ALL_TABLES}")
+    return names
+
+
+def get_run_id(job_args: dict) -> str:
+    """Glue's own ID of this run, so a Silver row can be traced to its run and log."""
+    return job_args.get("JOB_RUN_ID") or f"{job_args['JOB_NAME']}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S}"
 
 
 def find_bronze_s3_uri(table_name: str) -> str:
@@ -137,6 +168,32 @@ def read_bronze_csv(table_name: str, expected_cols: list) -> DataFrame:
     return df
 
 
+def typed(col: str, col_type: str):
+    """The value as its real type, or NULL if it does not fit. try_cast does the same with ANSI mode on or off."""
+    value = F.col(col)
+    if col_type in ("date", "timestamp"):
+        # A cast alone would also read "2026" and "10:30" as dates
+        value = F.when(value.rlike(r"^\d{4}-\d{2}-\d{2}" + ("$" if col_type == "date" else "([T ].+)?$")), value)
+    return value.try_cast(col_type)
+
+
+def value_problems(col: str, col_type: str) -> list:
+    value = typed(col, col_type)
+    problems = [F.when(F.col(col).isNotNull() & value.isNull(), F.lit(f"invalid_{col}"))]
+    if col not in MAY_BE_EMPTY:
+        problems.append(F.when(F.col(col).isNull(), F.lit(f"null_or_empty_{col}")))
+    if col in FACT_DATES:
+        day = F.to_date(F.from_utc_timestamp(value, DEFAULT_TZ))
+        problems.append(F.when(~day.between(F.lit(FIRST_DATE).cast("date"), F.lit(LAST_DATE).cast("date")), F.lit(f"out_of_range_{col}")))
+    elif col_type not in ("date", "timestamp", "boolean"):
+        problems.append(F.when(value < 0, F.lit(f"negative_{col}")))
+    return problems
+
+
+def margin_pct(cost, price):
+    return F.when(price > F.lit(0), F.round(((price - cost) / price) * F.lit(100), 2)).otherwise(F.lit(None))
+
+
 def split_rejects_and_dedupe(
     df: DataFrame,
     pk_col: str,
@@ -144,31 +201,38 @@ def split_rejects_and_dedupe(
     table_name: str,
     silver_root: str,
 ) -> DataFrame:
-    bad_cond = F.col("_corrupt_record").isNotNull() | F.col(pk_col).isNull()
-    rejects_df = df.filter(bad_cond).withColumn(
+    """Saves the bad rows with a reason, and returns the good ones with real types, one row per key."""
+    types = COLUMN_TYPES[table_name]
+    problems = [F.when(F.col(pk_col).isNull(), F.lit(f"null_or_empty_{pk_col}"))]
+    for col, col_type in types.items():
+        problems += value_problems(col, col_type)
+    if table_name == "products":
+        # Redshift's margin_pct is decimal(5,2). A cost more than ten times the price is a typing mistake
+        problems.append(F.when(margin_pct(typed("unit_cost", MONEY), typed("list_price", MONEY)) < LOWEST_MARGIN_PCT, F.lit("margin_too_low")))
+    checked = df.withColumn(
         "reject_reason",
-        F.concat_ws(
-            "; ",
-            F.when(F.col("_corrupt_record").isNotNull(), F.lit("corrupt_csv_row")),
-            F.when(F.col(pk_col).isNull(), F.lit(f"null_or_empty_{pk_col}")),
-        ),
+        F.when(F.col("_corrupt_record").isNotNull(), F.lit("corrupt_csv_row")).otherwise(F.concat_ws("; ", *problems)),
     )
-    if rejects_df.limit(1).count() > 0:
-        rejects_df.write.mode("overwrite").format("parquet").option("compression", "snappy").save(
-            f"{silver_root}/_rejects/{table_name}/"
-        )
+    is_bad = F.col("reject_reason") != ""
 
-    clean_df = df.filter(~bad_cond)
+    # Written even when empty, so the folder always describes the latest run
+    checked.filter(is_bad).write.mode("overwrite").format("parquet").option("compression", "snappy").save(
+        f"{silver_root}/_rejects/{table_name}/"
+    )
+    read, rejected, written = checked.agg(
+        F.count("*"), F.count_if(is_bad), F.count_distinct(F.when(~is_bad, F.col(pk_col)))
+    ).first()
+    print(f"[{table_name}] read {read}, written {written}, rejected {rejected}, deduplicated {read - rejected - written}")
+    row_counts[table_name] = read, rejected, written
+
+    # After the checks, so a bad new row cannot replace a good older one
+    clean_df = checked.filter(~is_bad).drop("reject_reason", "_corrupt_record").withColumns({c: typed(c, t) for c, t in types.items()})
     order_exprs = [F.col(c).desc_nulls_last() for c in order_cols] + [
         F.col("_source_file").desc(),
         F.xxhash64("*").desc(),
     ]
     w = Window.partitionBy(pk_col).orderBy(*order_exprs)
-    return (
-        clean_df.withColumn("_rn", F.row_number().over(w))
-        .filter(F.col("_rn") == 1)
-        .drop("_rn", "_corrupt_record")
-    )
+    return clean_df.withColumn("_rn", F.row_number().over(w)).filter(F.col("_rn") == 1).drop("_rn")
 
 
 def sync_catalog_table(df: DataFrame, table_name: str, location: str, partition_cols: list):
@@ -223,16 +287,28 @@ def write_silver(df: DataFrame, table_name: str, silver_root: str, partition_col
     if partition_cols:
         df = df.repartition(*partition_cols)  # one file per date instead of one per Spark task
     writer = df.write.mode("overwrite").format("parquet").option("compression", "snappy")
-    if partition_cols:
+    if partition_cols and not df.isEmpty():  # an empty table split by date has no files at all, so nobody could read it
         writer = writer.partitionBy(*partition_cols)
     writer.save(out_path)
     sync_catalog_table(df, table_name, out_path, partition_cols)
 
 
+def check_reject_limits(silver_root: str):
+    problems = []
+    for table, (read, rejected, written) in row_counts.items():
+        limit = max_reject_pct_reference if table in REFERENCE_TABLES else max_reject_pct
+        if rejected * 100 > limit * read:
+            problems.append(f"{table}: {rejected} of {read} rows rejected, the limit is {limit}%")
+        elif not written and not allow_large_delete:
+            problems.append(f"{table}: no rows to write. If that is right, run once with --allow_large_delete true")
+    if problems:
+        raise ValueError(f"Nothing was written to Silver. {'; '.join(problems)}. The rows and reasons are in {silver_root}/_rejects/")
+
+
 # ==============================================================================
 # TABLE TRANSFORMS
 # ==============================================================================
-def process_stores(silver_root: str):
+def process_stores(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "stores",
         ["store_id", "store_name", "city", "country", "store_type", "opened_date", "timezone", "is_active"],
@@ -251,10 +327,10 @@ def process_stores(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "stores", silver_root)
+    return out
 
 
-def process_suppliers(silver_root: str):
+def process_suppliers(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "suppliers",
         ["supplier_id", "supplier_name", "country", "lead_time_days", "payment_terms", "active"],
@@ -271,10 +347,10 @@ def process_suppliers(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "suppliers", silver_root)
+    return out
 
 
-def process_products(silver_root: str):
+def process_products(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "products",
         [
@@ -286,11 +362,6 @@ def process_products(silver_root: str):
     cost = F.col("unit_cost").cast("decimal(12,2)")
     price = F.col("list_price").cast("decimal(12,2)")
     margin = (price - cost).cast("decimal(12,2)")
-    margin_pct = (
-        F.when(price > F.lit(0), ((price - cost) / price) * F.lit(100))
-        .otherwise(F.lit(None))
-        .cast("decimal(7,2)")
-    )
 
     out = df.select(
         F.col("product_id").cast("string"),
@@ -307,15 +378,15 @@ def process_products(silver_root: str):
         F.col("is_active").cast("boolean"),
         F.to_timestamp("created_at").alias("created_at"),
         margin.alias("unit_margin"),
-        margin_pct.alias("margin_pct"),
+        margin_pct(cost, price).try_cast("decimal(7,2)").alias("margin_pct"),
         "_ingested_at",
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "products", silver_root)
+    return out
 
 
-def process_customers(silver_root: str):
+def process_customers(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "customers",
         ["customer_id", "customer_segment", "city", "country", "signup_date", "loyalty_tier", "email", "is_active"],
@@ -334,10 +405,10 @@ def process_customers(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "customers", silver_root)
+    return out
 
 
-def process_promotions(silver_root: str):
+def process_promotions(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "promotions",
         ["promotion_id", "promotion_name", "promotion_type", "discount_value", "start_date", "end_date", "channel", "status"],
@@ -356,7 +427,7 @@ def process_promotions(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "promotions", silver_root)
+    return out
 
 
 def process_orders(silver_root: str) -> DataFrame:
@@ -374,7 +445,7 @@ def process_orders(silver_root: str) -> DataFrame:
     tax = F.col("tax_amount").cast("decimal(12,2)")
     shipping = F.col("shipping_amount").cast("decimal(12,2)")
     billed_total = F.col("total_amount").cast("decimal(12,2)")
-    recalc_total = (subtotal + tax + shipping).cast("decimal(12,2)")
+    recalc_total = (subtotal + tax + shipping).try_cast("decimal(12,2)")
 
     out = df.select(
         F.col("order_id").cast("string"),
@@ -400,11 +471,10 @@ def process_orders(silver_root: str) -> DataFrame:
         "_run_id",
     )
 
-    write_silver(out, "orders", silver_root, ["order_date"])
     return out
 
 
-def process_order_lines(silver_root: str, orders_df: DataFrame = None):
+def process_order_lines(silver_root: str, orders_df: DataFrame = None) -> DataFrame:
     raw = read_bronze_csv(
         "order_lines",
         [
@@ -442,10 +512,10 @@ def process_order_lines(silver_root: str, orders_df: DataFrame = None):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "order_lines", silver_root, ["order_date"])
+    return out
 
 
-def process_payments(silver_root: str):
+def process_payments(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "payments",
         [
@@ -470,10 +540,10 @@ def process_payments(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "payments", silver_root, ["payment_date"])
+    return out
 
 
-def process_returns(silver_root: str):
+def process_returns(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "returns",
         ["return_id", "order_id", "customer_id", "return_timestamp", "reason", "refund_amount", "return_status"],
@@ -494,10 +564,10 @@ def process_returns(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "returns", silver_root, ["return_date"])
+    return out
 
 
-def process_inventory_snapshots(silver_root: str):
+def process_inventory_snapshots(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "inventory_snapshots",
         ["snapshot_id", "snapshot_timestamp", "store_id", "product_id", "on_hand_qty", "reserved_qty", "reorder_point", "source_system"],
@@ -527,10 +597,10 @@ def process_inventory_snapshots(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "inventory_snapshots", silver_root, ["snapshot_date"])
+    return out
 
 
-def process_competitor_prices(silver_root: str):
+def process_competitor_prices(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "competitor_prices",
         [
@@ -556,10 +626,10 @@ def process_competitor_prices(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "competitor_prices", silver_root, ["observation_date"])
+    return out
 
 
-def process_price_changes(silver_root: str):
+def process_price_changes(silver_root: str) -> DataFrame:
     raw = read_bronze_csv(
         "price_changes",
         ["price_change_id", "product_id", "store_id", "old_price", "new_price", "effective_timestamp", "reason"],
@@ -583,44 +653,90 @@ def process_price_changes(silver_root: str):
         "_source_file",
         "_run_id",
     )
-    write_silver(out, "price_changes", silver_root, ["effective_date"])
+    return out
 
 
 # ==============================================================================
 # MAIN EXECUTION
 # ==============================================================================
-silver_root = f"s3://{silver_bucket}/pricepulse/silver"
-selected = resolve_tables(tables_arg)
+PARTITION_COLS = {
+    "orders": ["order_date"],
+    "order_lines": ["order_date"],
+    "payments": ["payment_date"],
+    "returns": ["return_date"],
+    "inventory_snapshots": ["snapshot_date"],
+    "competitor_prices": ["observation_date"],
+    "price_changes": ["effective_date"],
+}
+PROCESS = {
+    "stores": process_stores,
+    "suppliers": process_suppliers,
+    "products": process_products,
+    "customers": process_customers,
+    "promotions": process_promotions,
+    "payments": process_payments,
+    "returns": process_returns,
+    "inventory_snapshots": process_inventory_snapshots,
+    "competitor_prices": process_competitor_prices,
+    "price_changes": process_price_changes,
+}
 
-orders_cache = None
-if "orders" in selected:
-    orders_cache = process_orders(silver_root)
 
-for tbl in selected:
-    if tbl == "orders":
-        continue
-    elif tbl == "order_lines":
-        process_order_lines(silver_root, orders_cache)
-    elif tbl == "stores":
-        process_stores(silver_root)
-    elif tbl == "suppliers":
-        process_suppliers(silver_root)
-    elif tbl == "products":
-        process_products(silver_root)
-    elif tbl == "customers":
-        process_customers(silver_root)
-    elif tbl == "promotions":
-        process_promotions(silver_root)
-    elif tbl == "payments":
-        process_payments(silver_root)
-    elif tbl == "returns":
-        process_returns(silver_root)
-    elif tbl == "inventory_snapshots":
-        process_inventory_snapshots(silver_root)
-    elif tbl == "competitor_prices":
-        process_competitor_prices(silver_root)
-    elif tbl == "price_changes":
-        process_price_changes(silver_root)
+def run_tables(selected: list, silver_root: str):
+    """Prepares and checks every table first, and only then overwrites Silver, so bad data changes nothing."""
+    row_counts.clear()
+    tables = {}
+    if "orders" in selected:
+        tables["orders"] = process_orders(silver_root).persist()
+    for tbl in selected:
+        if tbl == "order_lines":
+            tables[tbl] = process_order_lines(silver_root, tables.get("orders")).persist()
+        elif tbl != "orders":
+            tables[tbl] = PROCESS[tbl](silver_root).persist()
+    check_reject_limits(silver_root)
 
-print(f"Completed Bronze -> Silver for tables: {selected}")
-job.commit()
+    # Counting computes every value of the kept (persisted) rows, so an error shows up here and not during the write
+    for tbl, df in tables.items():
+        rows, expected = df.count(), row_counts[tbl][2]
+        if rows != expected:
+            raise ValueError(f"Nothing was written to Silver. {tbl} has {rows} rows ready, but {expected} passed the checks")
+
+    for tbl, df in tables.items():
+        write_silver(df, tbl, silver_root, PARTITION_COLS.get(tbl))
+        df.unpersist()
+
+
+# Glue runs this file as __main__; the tests import it, which starts nothing
+if __name__ == "__main__":
+    raw_args = getResolvedOptions(sys.argv, ["JOB_NAME"])
+    optional_keys = ["--bronze_bucket", "--silver_bucket", "--silver_database", "--tables", "--max_reject_pct", "--max_reject_pct_reference", "--allow_large_delete"]
+    extra_args = {}
+    for key in optional_keys:
+        if key in sys.argv:
+            idx = sys.argv.index(key)
+            if idx + 1 < len(sys.argv):
+                extra_args[key.lstrip("-")] = sys.argv[idx + 1]
+
+    bronze_bucket = extra_args.get("bronze_bucket", BRONZE_BUCKET)
+    silver_bucket = extra_args.get("silver_bucket", SILVER_BUCKET)
+    silver_db = extra_args.get("silver_database", SILVER_DB)
+    tables_arg = extra_args.get("tables", "all").strip()
+    max_reject_pct = float(extra_args.get("max_reject_pct", max_reject_pct))
+    max_reject_pct_reference = float(extra_args.get("max_reject_pct_reference", max_reject_pct_reference))
+    allow_large_delete = extra_args.get("allow_large_delete", "false").strip().lower() == "true"
+
+    sc = SparkContext.getOrCreate()
+    glueContext = GlueContext(sc)
+    spark = glueContext.spark_session
+    job = Job(glueContext)
+    job.init(raw_args["JOB_NAME"], raw_args)
+
+    configure_spark(spark)
+
+    run_id = get_run_id(raw_args)
+    s3_client = boto3.client("s3", region_name=REGION)
+    silver_root = f"s3://{silver_bucket}/pricepulse/silver"
+    selected = resolve_tables(tables_arg)
+    run_tables(selected, silver_root)
+    print(f"Completed Bronze -> Silver for tables: {selected}")
+    job.commit()

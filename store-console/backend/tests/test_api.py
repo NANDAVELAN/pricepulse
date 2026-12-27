@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import boto3
 import httpx
@@ -25,7 +26,7 @@ if str(STORE_CONSOLE_DIR) not in sys.path:
 from backend import auth, main  # noqa: E402
 from backend.config import settings  # noqa: E402
 from backend.main import app, mock_service  # noqa: E402
-from backend.services import llm_chat_service, price_crawler  # noqa: E402
+from backend.services import llm_chat_service, price_crawler, price_sync, redshift_client  # noqa: E402
 from backend.services.llm_chat_service import _build_provider_specs, validate_readonly_sql  # noqa: E402
 
 
@@ -166,6 +167,33 @@ def test_readonly_sql_validator():
             validate_readonly_sql(bad)
 
 
+@pytest.mark.parametrize("bad", [
+    "SELECT customer_name FROM gold.gold_dim_customers",
+    'SELECT c."Customer_Name" FROM gold.gold_dim_customers c',
+    "SELECT * FROM gold.gold_dim_customers",
+    "SELECT DISTINCT * FROM gold.gold_dim_customers LIMIT 5",
+    "SELECT TOP 5 * FROM gold.gold_dim_customers",
+    "SELECT c.* FROM gold.gold_dim_customers c",
+    "SELECT o.order_id, c . * FROM gold.gold_fact_orders o JOIN gold.gold_dim_customers c ON c.customer_sk = o.customer_sk",
+    "SELECT 1, * FROM gold.gold_dim_customers",
+    "WITH c AS (SELECT * FROM gold.gold_dim_customers) SELECT customer_id FROM c",
+    "SELECT x.c3 FROM gold.gold_dim_customers AS x (c1, c2, c3)",
+])
+def test_chat_cannot_read_customer_names(bad):
+    with pytest.raises(ValueError, match="customer"):
+        validate_readonly_sql(bad)
+
+
+def test_chat_can_still_analyse_customers():
+    for ok in [
+        "SELECT customer_segment, COUNT(*) FROM gold.gold_dim_customers GROUP BY 1",
+        "SELECT c.city, SUM(s.quantity * s.unit_price) FROM gold.gold_fact_sales s JOIN gold.gold_dim_customers c USING (customer_sk) GROUP BY 1",
+        "SELECT * FROM gold.gold_fact_orders",
+    ]:
+        assert validate_readonly_sql(ok)
+    assert "customer_name" not in llm_chat_service.REDSHIFT_SCHEMA_DOC
+
+
 def test_provider_order_hf_primary_openrouter_fallback():
     specs = _build_provider_specs()
     assert [s.name for s in specs] == ["huggingface", "openrouter"]
@@ -177,14 +205,20 @@ class FakeRedshift:
     """Answers the store, inventory, order-count and category queries; every other query returns no rows."""
 
     def __init__(self):
-        self.queries = []
+        self.queries, self.parameters, self.cancelled = [], [], []
+        self.status = "FINISHED"
 
-    def execute_statement(self, Sql, **_):
+    def execute_statement(self, Sql, Parameters=(), **_):
         self.queries.append(Sql)
+        self.parameters.append({p["name"]: p["value"] for p in Parameters})
         return {"Id": Sql}
 
     def describe_statement(self, Id):
-        return {"Status": "FINISHED", "HasResultSet": True}
+        return {"Status": self.status, "HasResultSet": True, "Error": "ERROR: permission denied for relation gold_dim_stores"}
+
+    def cancel_statement(self, Id):
+        self.cancelled.append(Id)
+        raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "CancelStatement")
 
     def get_statement_result(self, Id):
         rows = []
@@ -444,6 +478,33 @@ def test_aws_bill_publish_failure_returns_502(aws_fake):
     assert r.status_code == 502
 
 
+def test_a_failed_query_does_not_ask_for_a_new_login(aws_fake):
+    aws_fake.redshift.status = "FAILED"
+    r = client.get("/api/stores")
+    assert r.status_code == 503
+    assert "database" in r.json()["detail"] and "login" not in r.json()["detail"]
+    assert "permission denied" not in r.text  # the details are only in the log
+
+
+def test_a_slow_query_is_cancelled_and_says_so(aws_fake, monkeypatch):
+    aws_fake.redshift.status = "STARTED"
+    clock = iter(range(0, 10_000, 50))
+    monkeypatch.setattr(redshift_client, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    r = client.get("/api/stores")
+    assert r.status_code == 504  # also when the cancel itself fails, as in this fake
+    assert "too long" in r.json()["detail"] and "login" not in r.json()["detail"]
+    assert aws_fake.redshift.cancelled == aws_fake.redshift.queries
+
+
+def test_an_expired_login_still_says_so(aws_fake, monkeypatch):
+    def expired(**_):
+        raise NoCredentialsError()
+
+    monkeypatch.setattr(aws_fake.redshift, "execute_statement", expired)
+    r = client.get("/api/stores")
+    assert r.status_code == 503 and "aws login" in r.json()["detail"]
+
+
 class FakeS3:
     class exceptions:
         class NoSuchKey(Exception):
@@ -495,6 +556,20 @@ def test_price_sync_starts_once_then_can_be_undone_once(price_sync_aws):
     assert client.post(url + "/undo").status_code == 409
 
 
+EIGHT_PM_UTC = datetime(2026, 12, 14, 20, 0, tzinfo=timezone.utc)  # the next day in India
+
+
+def test_undo_uses_the_indian_date(price_sync_aws, monkeypatch):
+    url = "/api/stores/S001/price-sync"
+    started = client.post(url).json()
+    (key,) = price_sync_aws.s3.files
+    price_sync_aws.s3.files[key] = json.dumps({**started, "status": "DONE", "changed": 2}).encode()
+    monkeypatch.setattr(price_sync, "datetime", type("Clock", (datetime,), {"now": classmethod(lambda cls, tz=None: EIGHT_PM_UTC.astimezone(tz))}))
+    client.post(url + "/undo")
+    sent = price_sync_aws.redshift.parameters[-1]
+    assert (sent.get("date_sk"), sent.get("day")) == ("20261215", "2026-12-15")
+
+
 def test_price_sync_that_never_finished_can_be_restarted(price_sync_aws):
     url = "/api/stores/S001/price-sync"
     started = client.post(url).json()
@@ -538,6 +613,17 @@ def sync_lambda(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_sync_uses_the_indian_date_and_the_utc_time(sync_lambda, monkeypatch):
+    sent = []
+    monkeypatch.setattr(sync_lambda, "redshift", SimpleNamespace(batch_execute_statement=lambda Sqls, **_: sent.extend(Sqls) or {"Id": "1"}))
+    monkeypatch.setattr(sync_lambda, "wait_for", lambda _: None)
+    item = {"product_id": "P1", "competitor_price": 97, "old_price": 100, "new_price": 97, "reason": "Matched competitor"}
+    sync_lambda.write_prices("S1-1", [item], {"P1": {"product_sk": 1, "store_sk": 2}}, EIGHT_PM_UTC)
+    assert len(sent) == 2
+    for sql in sent:
+        assert "20261215, 1, 2" in sql and "'2026-12-14 20:00:00.000000', '2026-12-15'" in sql
 
 
 @pytest.mark.parametrize(

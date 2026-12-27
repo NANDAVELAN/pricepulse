@@ -3,7 +3,7 @@
 - **Database:** `pricepulse_dw`
 - **Schema:** `gold` (Galaxy / Fact Constellation Schema)
 - **Total User Tables:** 15 (6 Dimensions, 7 batch Facts, 2 POS streaming Facts)
-- **Total Rows:** 698,232 in the 13 batch tables (the POS tables grow with each load)
+- **Total Rows:** 698,232 in the 13 batch tables (the POS tables grow with each load). Every row count in this file is for the batch rows only: it leaves out the rows that the price sync adds to `gold_fact_price_changes` (`SYNC-`, `UNDO-`) and `gold_fact_competitor` (`WEB-`)
 
 ---
 
@@ -33,7 +33,7 @@
 |---|---|---|---|---|
 | `gold.gold_dim_products` | `supplier_sk` | `gold.gold_dim_suppliers` | `supplier_sk` | 100% matched (50 products → 39 of the 300 suppliers) |
 | `gold.gold_fact_orders` | `order_date_sk` | `gold.gold_dim_date` | `date_sk` | Note: named `order_date_sk` (other facts use `date_sk`) |
-| `gold.gold_fact_orders` | `customer_sk` | `gold.gold_dim_customers` | `customer_sk` | `-1` = `GUEST` checkout |
+| `gold.gold_fact_orders` | `customer_sk` | `gold.gold_dim_customers` | `customer_sk` | `-1` = `GUEST` checkout; empty = unknown ID, like every other key |
 | `gold.gold_fact_orders` | `store_sk` | `gold.gold_dim_stores` | `store_sk` | — |
 | `gold.gold_fact_orders` | `promotion_sk` | `gold.gold_dim_promotions` | `promotion_sk` | `0` = `NO_PROMO` |
 | `gold.gold_fact_sales` | `date_sk` | `gold.gold_dim_date` | `date_sk` | — |

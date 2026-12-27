@@ -85,7 +85,7 @@ class AwsStoreService:
     def __init__(self) -> None:
         self.db = RedshiftDataClient()
         self.schema = sc = settings.redshift_schema
-        # Bills from this console stay in their own tables, because the batch job replaces the others on every run
+        # Bills from this console stay in their own tables, because the batch job deletes rows it does not know from the others
         self.orders = f"""(
                 SELECT order_id, store_sk, order_date, order_timestamp, order_status, total_amount
                 FROM {sc}.gold_fact_orders

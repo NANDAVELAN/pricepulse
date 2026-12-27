@@ -25,6 +25,7 @@ from .services.aws_service import AwsStoreService
 from .services.chat_service import answer_mock_chat
 from .services.llm_chat_service import answer_llm_chat
 from .services.mock_service import MockStoreService
+from .services.redshift_client import QueryError
 
 app = FastAPI(
     title="PricePulse Store Console API",
@@ -44,9 +45,23 @@ app.add_middleware(
 logger = logging.getLogger(__name__)
 
 
+@app.exception_handler(QueryError)
+def query_failed(request: Request, exc: Exception):
+    logger.error("Redshift query failed for %s", request.url.path, exc_info=exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The database could not run this query. Try again. If it keeps failing, look in the app's log."},
+    )
+
+
+@app.exception_handler(TimeoutError)
+def query_too_slow(request: Request, exc: Exception):
+    logger.error("Redshift query timed out for %s", request.url.path, exc_info=exc)
+    return JSONResponse(status_code=504, content={"detail": "The database took too long to answer. Please try again in a minute."})
+
+
 @app.exception_handler(BotoCoreError)
 @app.exception_handler(ClientError)
-@app.exception_handler(TimeoutError)
 def aws_unavailable(request: Request, exc: Exception):
     logger.error("AWS call failed for %s", request.url.path, exc_info=exc)
     return JSONResponse(
