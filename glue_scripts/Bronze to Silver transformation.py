@@ -83,7 +83,11 @@ row_counts = {}
 def resolve_tables(selection: str) -> list:
     if not selection or selection.lower() == "all":
         return ALL_TABLES
-    return [t.strip() for t in selection.split(",") if t.strip() in ALL_TABLES]
+    names = [t.strip() for t in selection.split(",") if t.strip()]
+    unknown = [t for t in names if t not in ALL_TABLES]
+    if unknown or not names:
+        raise ValueError(f"--tables has unknown names {unknown}. Use 'all' or names from {ALL_TABLES}")
+    return names
 
 
 def find_bronze_s3_uri(table_name: str) -> str:

@@ -140,3 +140,9 @@ def test_a_clean_run_clears_the_rejects_of_the_run_before(lake):
     lake.write("payments", ROWS["payments"])
     lake.to_silver("payments")
     assert lake.rejects("payments") == {}
+
+
+@pytest.mark.parametrize("tables", ["order_line", "orders,Stores", " , "])
+def test_an_unknown_table_name_stops_the_job(lake, tables):
+    with pytest.raises(ValueError, match="--tables"):
+        lake.b2s.resolve_tables(tables)

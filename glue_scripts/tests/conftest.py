@@ -95,6 +95,9 @@ class Lake:
     def to_silver(self, tables="all"):
         return self.b2s.run_tables(self.b2s.resolve_tables(tables), self.silver_root)
 
+    def to_gold(self, tables="all"):
+        self.s2g.run_tables(self.s2g.resolve_tables(tables))
+
     def silver(self, table):
         return self.spark.read.parquet(f"{self.silver_root}/{table}/").collect()
 
