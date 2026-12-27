@@ -565,6 +565,23 @@ GOLD_TABLES = {
 }
 
 
+# {Gold table: (Silver table, rows that the job adds, {Gold column: Silver column} whose totals must match)}
+SILVER_SOURCES = {
+    "gold_dim_suppliers": ("suppliers", 0, {}),
+    "gold_dim_customers": ("customers", 1, {}),  # GUEST
+    "gold_dim_stores": ("stores", 0, {}),
+    "gold_dim_promotions": ("promotions", 1, {}),  # NO_PROMO
+    "gold_dim_products": ("products", 0, {"list_price": "list_price"}),
+    "gold_fact_orders": ("orders", 0, {"total_amount": "billed_total_amount"}),
+    "gold_fact_sales": ("order_lines", 0, {"line_amount": "line_amount", "quantity": "quantity"}),
+    "gold_fact_payments": ("payments", 0, {"payment_amount": "payment_amount"}),
+    "gold_fact_returns": ("returns", 0, {"refund_amount": "refund_amount"}),
+    "gold_fact_inventory": ("inventory_snapshots", 0, {"on_hand_qty": "on_hand_qty"}),
+    "gold_fact_competitor": ("competitor_prices", 0, {"competitor_price": "competitor_price"}),
+    "gold_fact_price_changes": ("price_changes", 0, {"new_price": "new_price"}),
+}
+
+
 def resolve_tables(selection: str) -> list:
     """The chosen tables, dimensions first, because the facts look up their keys."""
     groups = {"all": DIM_ORDER + FACT_ORDER, "dims": DIM_ORDER, "facts": FACT_ORDER}
@@ -581,6 +598,19 @@ def check_keys(table_name: str, key: str) -> list:
     rows, with_key, keys = built[table_name].agg(F.count("*"), F.count(key), F.count_distinct(key)).first()
     print(f"[{table_name}] {rows} rows")
     return [f"{table_name}: {rows - with_key} rows without {key}, {with_key - keys} duplicates"] if rows != keys else []
+
+
+def check_against_silver(table_name: str) -> list:
+    if table_name not in SILVER_SOURCES:
+        return []
+    silver_name, added, columns = SILVER_SOURCES[table_name]
+    in_gold = built[table_name].agg(F.count("*"), *[F.sum(c) for c in columns]).first()
+    in_silver = read_silver_table(silver_name).agg(F.count("*") + added, *[F.sum(c) for c in columns.values()]).first()
+    return [
+        f"{table_name}: {what} is {gold}, but Silver has {silver}"
+        for what, gold, silver in zip(["rows", *columns], in_gold, in_silver)
+        if gold != silver
+    ]
 
 
 def check_unknown_ids(table_name: str, key: str) -> list:
@@ -637,7 +667,8 @@ def run_tables(tables: list):
     for t in tables:
         build, key, _ = GOLD_TABLES[t]
         built[t] = build().persist()  # kept, so the checks, S3 and Redshift do not each compute it again
-        problems += check_keys(t, key) + check_unknown_ids(t, key) + check_gone_rows(t, key)
+        problems += check_keys(t, key) + check_against_silver(t) + check_unknown_ids(t, key)
+        problems += check_gone_rows(t, key)  # last, because it can add rows that are not in Silver
     if problems:
         raise ValueError(f"Nothing was written to Gold. {'; '.join(problems)}")
 

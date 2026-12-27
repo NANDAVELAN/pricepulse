@@ -155,3 +155,22 @@ def test_unknown_ids_stop_the_job_and_never_look_like_a_guest_or_no_promotion(la
     assert sales["L2"][0] == -1 and sales["L2"][3] == 0
     assert [r.customer_sk for r in lake.gold("gold_fact_payments")] == [None]
     assert {r.product_id: r.supplier_sk for r in lake.gold("gold_dim_products")}["P1"] is None
+
+
+def test_gold_must_have_the_rows_and_totals_of_silver(lake):
+    lake.to_silver()
+    tables = lake.s2g.GOLD_TABLES
+    broken = {
+        "gold_dim_customers": lambda df: df.filter("customer_id <> 'GUEST'"),
+        "gold_fact_sales": lambda df: df.filter("order_line_id <> 'L1'"),
+        "gold_fact_payments": lambda df: df.withColumn("payment_amount", F.lit(1)),
+    }
+    for name, change in broken.items():
+        build, *rest = tables[name]
+        tables[name] = (lambda build=build, change=change: change(build()), *rest)
+    with pytest.raises(ValueError) as error:
+        lake.to_gold()
+    for problem in ("gold_dim_customers: rows is 1, but Silver has 2", "gold_fact_sales: rows is 3, but Silver has 4",
+                    "gold_fact_sales: line_amount is 600.00, but Silver has 800.00", "gold_fact_payments: payment_amount is 1, but Silver has 210.00"):
+        assert problem in str(error.value)
+    assert not (lake.root / "gold").exists()
