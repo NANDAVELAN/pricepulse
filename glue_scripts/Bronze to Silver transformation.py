@@ -300,7 +300,7 @@ def check_reject_limits(silver_root: str):
         if rejected * 100 > limit * read:
             problems.append(f"{table}: {rejected} of {read} rows rejected, the limit is {limit}%")
         elif not written and not allow_large_delete:
-            problems.append(f"{table}: no rows to write")
+            problems.append(f"{table}: no rows to write. If that is right, run once with --allow_large_delete true")
     if problems:
         raise ValueError(f"Nothing was written to Silver. {'; '.join(problems)}. The rows and reasons are in {silver_root}/_rejects/")
 
