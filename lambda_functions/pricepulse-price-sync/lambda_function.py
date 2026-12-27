@@ -163,7 +163,8 @@ def fail(status, error):
 
 def write_prices(sync_id, items, rows, now):
     """Both tables change together or not at all."""
-    ts, day, date_sk = now.strftime("%Y-%m-%d %H:%M:%S.%f"), now.strftime("%Y-%m-%d"), now.strftime("%Y%m%d")
+    # The time is in UTC and the date is the shop's, like in every other fact table
+    ts, day, date_sk = now.strftime("%Y-%m-%d %H:%M:%S.%f"), f"{now.astimezone(IST):%Y-%m-%d}", f"{now.astimezone(IST):%Y%m%d}"
     seen, changed = [], []
     for i in items:
         r = rows[i["product_id"]]

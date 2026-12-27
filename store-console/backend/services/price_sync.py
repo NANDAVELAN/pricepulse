@@ -13,6 +13,7 @@ from ..config import settings
 from ..models import PriceSyncStatus
 from . import price_crawler
 from .aws_service import AwsStoreService
+from .billing import IST
 
 # The crawl stops after 9 minutes. Then SQS tries the Lambda up to 3 times: each try takes at most 1 minute,
 # and a failed message comes back after the 6 minute visibility timeout, so the last try ends by minute 9 + 13 = 22.
@@ -93,20 +94,21 @@ def undo(aws: AwsStoreService, store_id: str) -> PriceSyncStatus:
     status = get_status(aws, store_id)
     if not status or status.status != "DONE" or not status.changed or status.undone:
         raise HTTPException(status_code=409, detail="There is no price sync to undo for this store.")
+    today = datetime.now(IST)  # the shop's date, like in every other fact table
     # Adds the reverse change instead of deleting, so the price history stays complete. Running it twice changes nothing.
     aws.db.execute_sql(
         f"""
         INSERT INTO {aws.schema}.gold_fact_price_changes
             (price_change_id, date_sk, product_sk, store_sk, reason, old_price, new_price, price_delta, effective_timestamp, effective_date)
-        SELECT REPLACE(price_change_id, 'SYNC-', 'UNDO-'), CAST(TO_CHAR(GETDATE(), 'YYYYMMDD') AS INT), product_sk, store_sk,
-               'Sync undone', new_price, old_price, -price_delta, GETDATE(), CAST(GETDATE() AS DATE)
+        SELECT REPLACE(price_change_id, 'SYNC-', 'UNDO-'), CAST(:date_sk AS INT), product_sk, store_sk,
+               'Sync undone', new_price, old_price, -price_delta, GETDATE(), CAST(:day AS DATE)
         FROM {aws.schema}.gold_fact_price_changes
         WHERE price_change_id LIKE 'SYNC-' || :sync_id || '-%'
           AND NOT EXISTS (
               SELECT 1 FROM {aws.schema}.gold_fact_price_changes WHERE price_change_id LIKE 'UNDO-' || :sync_id || '-%'
           )
         """,
-        {"sync_id": status.sync_id},
+        {"sync_id": status.sync_id, "day": f"{today:%Y-%m-%d}", "date_sk": f"{today:%Y%m%d}"},
     )
     status.undone = True
     _save(status)
