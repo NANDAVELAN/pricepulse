@@ -42,7 +42,7 @@ All are tagged `Project=pricepulse`.
 
 | Allowed | On |
 |---|---|
-| Run Redshift Data API statements, and read the results of its own | `pricepulse-wg` workgroup |
+| Run Redshift Data API statements, and read the results of its own or cancel them (`redshift-data:CancelStatement`) | `pricepulse-wg` workgroup |
 | Put records | `pricepulse-pos-bills-stream` |
 | List | `nandy-pricepulse-bronze` (without it, S3 reports a missing status file as AccessDenied) |
 | Read objects | `pricepulse/*` and the app package in that bucket |
@@ -181,7 +181,8 @@ Redshift also has its own endpoint in the VPC, which AWS manages; `status` leave
 | 502 from nginx | The app is not running. In a shell: `sudo journalctl -u pricepulse -n 50` |
 | "This user has no permanent password yet" | Set one with the command above |
 | Sent back to the login page | The token ended after 12 hours. Sign in again |
-| 500 and `permission denied` in the log | A Redshift grant is missing, often for a new table |
+| "The database could not run this query" | The reason is in the app log. `permission denied` there means that a Redshift grant is missing, often for a new table |
+| "The database took too long to answer" | The query passed its time limit and was cancelled. Redshift may still be waking up: try again. If the log says "Could not cancel", the role lacks `redshift-data:CancelStatement` |
 | "Can't reach AWS" | Look in the app log. The message suggests `aws login`, but on the server the cause is the role's permissions or Redshift |
 | Chat gives only simple answers | No LLM keys in Parameter Store, or the app has not restarted since they were added |
 | Silver to Gold fails to connect or times out | The VPC endpoints are deleted. Run `.\deploy\pricepulse-cost.ps1 glue-on`, then run the job again |

@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import boto3
 import httpx
@@ -25,7 +26,7 @@ if str(STORE_CONSOLE_DIR) not in sys.path:
 from backend import auth, main  # noqa: E402
 from backend.config import settings  # noqa: E402
 from backend.main import app, mock_service  # noqa: E402
-from backend.services import llm_chat_service, price_crawler  # noqa: E402
+from backend.services import llm_chat_service, price_crawler, redshift_client  # noqa: E402
 from backend.services.llm_chat_service import _build_provider_specs, validate_readonly_sql  # noqa: E402
 
 
@@ -177,14 +178,20 @@ class FakeRedshift:
     """Answers the store, inventory, order-count and category queries; every other query returns no rows."""
 
     def __init__(self):
-        self.queries = []
+        self.queries, self.parameters, self.cancelled = [], [], []
+        self.status = "FINISHED"
 
-    def execute_statement(self, Sql, **_):
+    def execute_statement(self, Sql, Parameters=(), **_):
         self.queries.append(Sql)
+        self.parameters.append({p["name"]: p["value"] for p in Parameters})
         return {"Id": Sql}
 
     def describe_statement(self, Id):
-        return {"Status": "FINISHED", "HasResultSet": True}
+        return {"Status": self.status, "HasResultSet": True, "Error": "ERROR: permission denied for relation gold_dim_stores"}
+
+    def cancel_statement(self, Id):
+        self.cancelled.append(Id)
+        raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "CancelStatement")
 
     def get_statement_result(self, Id):
         rows = []
@@ -442,6 +449,33 @@ def test_aws_bill_publish_failure_returns_502(aws_fake):
     aws_fake.fail = True
     r = client.post("/api/stores/S001/bills", json={"lines": [{"product_id": "A", "qty": 1}]})
     assert r.status_code == 502
+
+
+def test_a_failed_query_does_not_ask_for_a_new_login(aws_fake):
+    aws_fake.redshift.status = "FAILED"
+    r = client.get("/api/stores")
+    assert r.status_code == 503
+    assert "database" in r.json()["detail"] and "login" not in r.json()["detail"]
+    assert "permission denied" not in r.text  # the details are only in the log
+
+
+def test_a_slow_query_is_cancelled_and_says_so(aws_fake, monkeypatch):
+    aws_fake.redshift.status = "STARTED"
+    clock = iter(range(0, 10_000, 50))
+    monkeypatch.setattr(redshift_client, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    r = client.get("/api/stores")
+    assert r.status_code == 504  # also when the cancel itself fails, as in this fake
+    assert "too long" in r.json()["detail"] and "login" not in r.json()["detail"]
+    assert aws_fake.redshift.cancelled == aws_fake.redshift.queries
+
+
+def test_an_expired_login_still_says_so(aws_fake, monkeypatch):
+    def expired(**_):
+        raise NoCredentialsError()
+
+    monkeypatch.setattr(aws_fake.redshift, "execute_statement", expired)
+    r = client.get("/api/stores")
+    assert r.status_code == 503 and "aws login" in r.json()["detail"]
 
 
 class FakeS3:

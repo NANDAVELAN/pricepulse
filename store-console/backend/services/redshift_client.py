@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from typing import Any, Optional
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
 from ..config import settings
+
+
+logger = logging.getLogger(__name__)
+
+
+class QueryError(RuntimeError):
+    """Redshift was reached, but could not run the query."""
 
 
 class TTLCache:
@@ -64,6 +73,13 @@ class RedshiftDataClient:
             return cell["blobValue"]
         return next(iter(cell.values()))
 
+    def _cancel(self, stmt_id: str) -> None:
+        """Otherwise the query keeps running, and costing, after we stop waiting for it."""
+        try:
+            self._client.cancel_statement(Id=stmt_id)
+        except (BotoCoreError, ClientError) as e:
+            logger.warning("Could not cancel Redshift statement %s: %s", stmt_id, e)
+
     def execute_sql(
         self,
         sql: str,
@@ -98,6 +114,7 @@ class RedshiftDataClient:
                     failed_msg = desc.get("Error", "Unknown error")
                     break
                 if time.monotonic() > deadline:
+                    self._cancel(stmt_id)
                     raise TimeoutError(f"Redshift statement {stmt_id} timed out after {timeout_seconds}s")
                 time.sleep(poll_interval)
 
@@ -109,7 +126,7 @@ class RedshiftDataClient:
                 or "resuming" in failed_msg.lower()
                 or "try again" in failed_msg.lower()
             )
-            last_err = RuntimeError(f"Redshift statement FAILED: {failed_msg}")
+            last_err = QueryError(f"Redshift statement {status}: {failed_msg}")
             if not is_transient or attempt == 2:
                 raise last_err
             time.sleep(1.5 * (attempt + 1))
