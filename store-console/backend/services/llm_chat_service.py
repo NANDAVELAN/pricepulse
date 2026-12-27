@@ -20,7 +20,7 @@ REDSHIFT_SCHEMA_DOC = """Redshift schema `gold` tables in database `pricepulse_d
 - gold.gold_dim_products(product_sk BIGINT, product_id VARCHAR, sku VARCHAR, product_name VARCHAR, category VARCHAR, brand VARCHAR, supplier_sk BIGINT, supplier_id VARCHAR, unit_cost NUMERIC, list_price NUMERIC, unit_margin NUMERIC, margin_pct NUMERIC, tax_rate NUMERIC, unit VARCHAR, currency VARCHAR, is_active BOOLEAN)
 - gold.gold_dim_suppliers(supplier_sk BIGINT, supplier_id VARCHAR, supplier_name VARCHAR, country VARCHAR, lead_time_days INT, payment_terms VARCHAR, is_active BOOLEAN)
 - gold.gold_dim_date(date_sk INT, full_date DATE, year INT, quarter INT, month INT, month_name VARCHAR, day INT, day_of_week INT, weekday_name VARCHAR, week_of_year INT, year_month VARCHAR, is_weekend BOOLEAN)
-- gold.gold_dim_customers(customer_sk BIGINT, customer_id VARCHAR, customer_name VARCHAR, city VARCHAR, customer_segment VARCHAR, loyalty_tier VARCHAR, signup_date DATE, is_active BOOLEAN)
+- gold.gold_dim_customers(customer_sk BIGINT, customer_id VARCHAR, city VARCHAR, customer_segment VARCHAR, loyalty_tier VARCHAR, signup_date DATE, is_active BOOLEAN)
 - gold.gold_dim_promotions(promotion_sk BIGINT, promotion_id VARCHAR, promotion_name VARCHAR, promotion_type VARCHAR, discount_value NUMERIC, start_date DATE, end_date DATE, channel VARCHAR, status VARCHAR)
 - gold.gold_fact_orders(order_id VARCHAR, order_date_sk INT, customer_sk BIGINT, store_sk BIGINT, promotion_sk BIGINT, customer_id VARCHAR, store_id VARCHAR, order_timestamp TIMESTAMP, order_status VARCHAR, channel VARCHAR, currency VARCHAR, subtotal NUMERIC, tax_amount NUMERIC, shipping_amount NUMERIC, total_amount NUMERIC, order_date DATE)
 - gold.gold_fact_sales(order_line_id VARCHAR, order_id VARCHAR, date_sk INT, customer_sk BIGINT, product_sk BIGINT, store_sk BIGINT, promotion_sk BIGINT, quantity INT, unit_price NUMERIC, discount_amount NUMERIC, line_amount NUMERIC, order_date DATE)
@@ -40,6 +40,7 @@ Important conventions:
 - Always anchor date filters relative to the store's latest `order_date` or `bill_date` rather than `CURRENT_DATE`.
 - `gold_fact_returns.product_sk` is NULL when the order had several products, because the source does not say which one came back. Say so when ranking returned products.
 - The current selling price in a store is the latest `gold_fact_price_changes.new_price` whose `price_change_id` starts with SYNC- or UNDO-; if there is none, it is `gold_dim_products.list_price`.
+- Customer names are private and cannot be queried. With `gold_dim_customers`, name every column you need instead of using `*`.
 - Always filter queries to the active store (`store_sk = ...`) unless the user explicitly asks to compare across stores."""
 
 CHAT_TOTAL_SECONDS = 60.0
@@ -50,6 +51,10 @@ FORBIDDEN_SQL_RE = re.compile(
     re.IGNORECASE,
 )
 SYSTEM_OBJECT_RE = re.compile(r"\b(pg_|stl_|stv_|svl_|svv_|svcs_|sys_|information_schema\b|set_config\b)", re.IGNORECASE)
+# Customer names must not reach an outside LLM. With this table a star, or new names for its columns, would bring them back
+CUSTOMER_TABLE_RE = re.compile(r"\bgold_dim_customers\b", re.IGNORECASE)
+STAR_RE = re.compile(r"(\bSELECT|\bALL|\bDISTINCT|\bTOP\s+\d+|[.,])\s*\*", re.IGNORECASE)  # not COUNT(*) or a * b
+RENAMED_COLUMNS_RE = re.compile(r'\bgold_dim_customers"?\s+(AS\s+)?(?!(USING|ON|WHERE)\b)"?\w+"?\s*\(', re.IGNORECASE)
 
 TOOLS = [
     {
@@ -112,6 +117,11 @@ def validate_readonly_sql(raw_sql: str) -> str:
 
     if SYSTEM_OBJECT_RE.search(no_comments):
         raise ValueError("System tables and functions are not permitted.")
+
+    if re.search("customer_name", no_comments, re.IGNORECASE):
+        raise ValueError("customer_name is private. Use customer_id instead.")
+    if CUSTOMER_TABLE_RE.search(no_comments) and (STAR_RE.search(no_comments) or RENAMED_COLUMNS_RE.search(no_comments)):
+        raise ValueError("With gold_dim_customers, name every column you need: no SELECT *, alias.* or renamed column lists.")
 
     if not re.search(r"\bLIMIT\s+\d+\b", no_comments, re.IGNORECASE):
         no_comments = f"SELECT * FROM ({no_comments}) AS _pp_sub LIMIT 100"

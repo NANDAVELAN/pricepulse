@@ -167,6 +167,33 @@ def test_readonly_sql_validator():
             validate_readonly_sql(bad)
 
 
+@pytest.mark.parametrize("bad", [
+    "SELECT customer_name FROM gold.gold_dim_customers",
+    'SELECT c."Customer_Name" FROM gold.gold_dim_customers c',
+    "SELECT * FROM gold.gold_dim_customers",
+    "SELECT DISTINCT * FROM gold.gold_dim_customers LIMIT 5",
+    "SELECT TOP 5 * FROM gold.gold_dim_customers",
+    "SELECT c.* FROM gold.gold_dim_customers c",
+    "SELECT o.order_id, c . * FROM gold.gold_fact_orders o JOIN gold.gold_dim_customers c ON c.customer_sk = o.customer_sk",
+    "SELECT 1, * FROM gold.gold_dim_customers",
+    "WITH c AS (SELECT * FROM gold.gold_dim_customers) SELECT customer_id FROM c",
+    "SELECT x.c3 FROM gold.gold_dim_customers AS x (c1, c2, c3)",
+])
+def test_chat_cannot_read_customer_names(bad):
+    with pytest.raises(ValueError, match="customer"):
+        validate_readonly_sql(bad)
+
+
+def test_chat_can_still_analyse_customers():
+    for ok in [
+        "SELECT customer_segment, COUNT(*) FROM gold.gold_dim_customers GROUP BY 1",
+        "SELECT c.city, SUM(s.quantity * s.unit_price) FROM gold.gold_fact_sales s JOIN gold.gold_dim_customers c USING (customer_sk) GROUP BY 1",
+        "SELECT * FROM gold.gold_fact_orders",
+    ]:
+        assert validate_readonly_sql(ok)
+    assert "customer_name" not in llm_chat_service.REDSHIFT_SCHEMA_DOC
+
+
 def test_provider_order_hf_primary_openrouter_fallback():
     specs = _build_provider_specs()
     assert [s.name for s in specs] == ["huggingface", "openrouter"]
