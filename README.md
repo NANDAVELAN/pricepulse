@@ -78,13 +78,13 @@ Pressing **Sync prices** reprices one store. A small model finds the most profit
 
 **1. Learn how customers react to price** ([ml/train_price_model.py](ml/train_price_model.py), run by hand)
 
-The model is a pair of Poisson regressions, trained on weekly sales per product and store from Redshift. One predicts how many bills contain the product, the other how many units each of those bills has. They use:
+The model is a pair of Poisson regressions, trained on weekly sales per product and store from Redshift. Only completed orders count, because cancelled and refunded ones are not real demand. One predicts how many bills contain the product, the other how many units each of those bills has. They use:
 
 - the product's price compared with its list price
 - its price compared with the competitor's
 - how many orders the store had that week
 
-The result is one number per product, its **price elasticity**: how many percent sales change when the price rises 1%. Across the 50 products it averages -3.6 and ranges from -2.2 to -4.6. Products with little evidence are pulled towards the average. The numbers are saved in `price_model.json`, which ships with the Lambda.
+The result is one number per product, its **price elasticity**: how many percent sales change when the price rises 1%. Across the 50 products it averages -3.6 and ranges from -1.9 to -4.5. Products with little evidence are pulled towards the average. The numbers are saved in `price_model.json`, which ships with the Lambda.
 
 **2. Find the best price** ([lambda_function.py](lambda_functions/pricepulse-price-sync/lambda_function.py))
 
@@ -113,9 +113,9 @@ It was checked on the latest 10 weeks, which it never trained on.
 
 | Forecast | Error in weekly units |
 |---|---|
-| Simple average | 51.7% |
-| Model without price | 49.1% |
-| Model | **45.5%** |
+| Simple average | 52.8% |
+| Model without price | 50.1% |
+| Model | **47.8%** |
 
 Estimated profit in those weeks is 6% higher than simply matching the competitor, but **about the same as never changing the list price**. The sales are simulated, so this tests the method and does not forecast real profit.
 

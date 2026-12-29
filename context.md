@@ -140,8 +140,9 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 
 `ml/train_price_model.py` learns from Redshift how much each product's weekly units fall when its price rises. It writes `price_model.json` next to the Lambda; redeploy the Lambda to use it.
 
-- It trains on 42 weeks and is checked on the latest 10. Forecast error there: 45.5%, against 51.7% for a simple average.
-- Estimated profit in those 10 weeks, compared with matching the competitor: +6% with the 5% cap, +12% without it. The cap exists because, alone, the model ignores the competitor and prices near the highest level it has seen.
+- It trains on 42 weeks and is checked on the latest 10. Forecast error there: 47.8%, against 52.8% for a simple average.
+- It learns only from `COMPLETED` orders, like the sales screens. About 40% of the simulated orders are cancelled or refunded.
+- Estimated profit in those 10 weeks, compared with matching the competitor: +6% with the 5% cap, +11% without it. The cap exists because, alone, the model ignores the competitor and prices near the highest level it has seen.
 - With the cap, that profit is about the same as never changing the list price. The data is simulated, so treat these as a check of the method, not a forecast.
 - Weeks without a sale have no recorded price. The training corrects for this; without it, customers look less price-sensitive than they are.
 - There is no MRP in the data, so the Lambda cannot check that a price stays below it.
