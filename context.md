@@ -13,7 +13,7 @@ Background for anyone, human or AI assistant, picking up this project. The [READ
 | Undo of a price sync | Working; tested live on 2026-12-15: a sync changed 44 of 50 prices, Undo restored all of them, and a second Undo was refused |
 | Price model (`ml/`) | Used by every price sync; retrained by hand |
 | Hosted console (EC2, CloudFront, Cognito) | Deployed on 2026-12-15, and redeployed that day with POS bills in the overview, sales and stock; see [docs/deployment.md](docs/deployment.md). **Sync prices** is off there |
-| Infrastructure as code | Terraform covers only the two price sync queues ([infra/](infra/README.md)); everything else was created in the AWS Console or with the AWS CLI |
+| Infrastructure as code | Terraform covers only the two price sync queues and the GitHub deploy role ([infra/](infra/README.md)); everything else was created in the AWS Console or with the AWS CLI |
 
 ## Architecture
 
@@ -138,7 +138,7 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 
 ### The price model
 
-`ml/train_price_model.py` learns from Redshift how much each product's weekly units fall when its price rises. It writes `price_model.json` next to the Lambda; redeploy the Lambda to use it.
+`ml/train_price_model.py` learns from Redshift how much each product's weekly units fall when its price rises. It writes `price_model.json` next to the Lambda; merge it to `main` to use it.
 
 - It trains on 42 weeks and is checked on the latest 10. Forecast error there: 47.8%, against 52.8% for a simple average.
 - It learns only from `COMPLETED` orders, like the sales screens. About 40% of the simulated orders are cancelled or refunded.
@@ -149,6 +149,7 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 
 ## Decisions and why
 
+- **GitHub deploys the price sync Lambda** when its folder changes on `main` and the backend tests pass. It signs in with a short-lived token, so no AWS keys are stored, and its role can change only that Lambda. To roll back, revert the commit. The POS loader, the Glue jobs and the hosted console are still deployed by hand.
 - **The crawl runs in the app, not in Lambda.** spencers.in answers 403 to requests from AWS. Any 403 or 429 stops the sync and changes nothing.
 - **The hosted console never crawls.** `PRICE_SYNC_QUEUE_URL` is empty on the server, so the button stops before the crawl.
 - **Cognito users get no AWS access.** They can only call the app, and the server's role reads Redshift. A stolen login cannot reach the data directly.
