@@ -18,16 +18,18 @@ MIN_MARGIN = 1.05  # the same limits as the Lambda
 COMPETITOR_CAP = 1.05
 MODEL_FILE = Path(__file__).parents[1] / "lambda_functions" / "pricepulse-price-sync" / "price_model.json"
 
-# One row per product, store and week that had a sale and a known competitor price
+# One row per product, store and week that had a sale and a known competitor price. Only completed orders show real demand
 SQL = """
     WITH traffic AS (
         SELECT store_sk, DATE_TRUNC('week', order_date) AS week, COUNT(*) AS orders
-        FROM gold.gold_fact_orders GROUP BY 1, 2
+        FROM gold.gold_fact_orders WHERE order_status = 'COMPLETED' GROUP BY 1, 2
     ),
     sales AS (
         SELECT product_sk, store_sk, DATE_TRUNC('week', order_date) AS week, COUNT(*) AS lines, SUM(quantity) AS units,
                SUM(quantity * unit_price) / SUM(quantity) AS price
-        FROM gold.gold_fact_sales GROUP BY 1, 2, 3
+        FROM gold.gold_fact_sales
+        WHERE order_id IN (SELECT order_id FROM gold.gold_fact_orders WHERE order_status = 'COMPLETED')
+        GROUP BY 1, 2, 3
     ),
     competitor AS (
         SELECT product_sk, store_sk, DATE_TRUNC('week', observation_date) AS week, AVG(competitor_price) AS price
