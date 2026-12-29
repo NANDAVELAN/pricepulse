@@ -122,7 +122,7 @@ Estimated profit in those weeks is 6% higher than simply matching the competitor
 ### What it does not do
 
 - It does not use stock levels, promotions or product expiry. The warehouse has stock and promotion data, but the model does not read it.
-- It does not retrain itself. Retraining and redeploying the Lambda are manual steps.
+- It does not retrain itself. Retraining is a manual step; merging the new `price_model.json` to `main` deploys it.
 - Nothing reprices on its own. A person has to press the button.
 - It runs in a Lambda. SageMaker appears only in the original vision.
 
@@ -154,7 +154,7 @@ In Git Bash on Windows, use `./start.sh --mode mock`.
 
 ### Use live AWS data
 
-1. Deploy the AWS resources in the architecture above. Terraform in [infra/](infra/README.md) covers only the two price sync queues; create the rest by hand.
+1. Deploy the AWS resources in the architecture above. Terraform in [infra/](infra/README.md) covers only the two price sync queues and the role for automatic deploys; create the rest by hand.
 2. In `store-console/backend/.env`, set `DATA_MODE=aws`, `FIREHOSE_STREAM_NAME` (for billing) and `PRICE_SYNC_QUEUE_URL` (for price sync). For chat, also set `BEDROCK_MODEL_ID` (uses your AWS login), `HF_TOKEN` or `OPENROUTER_API_KEY`.
 3. Run `.\start.ps1`. It opens `aws login` if your session has expired.
 
@@ -211,8 +211,8 @@ All tests use fake AWS clients, so they never contact AWS. GitHub Actions runs t
 | `lambda_functions/` | Two Lambdas: one sets prices after a sync, one loads POS bills |
 | `ml/` | Trains the price model from Redshift (`pip install -r ml/requirements.txt`, then `python ml/train_price_model.py`) |
 | `deploy/` | Scripts that redeploy the hosted console, and show, stop and start what costs money |
-| `infra/` | Terraform for the two price sync queues |
-| `.github/workflows/` | The tests that run on every push |
+| `infra/` | Terraform for the two price sync queues and the GitHub deploy role |
+| `.github/workflows/` | The tests that run on every push, and the automatic deploy of the price sync Lambda |
 | `docs/deployment.md` | How the hosted console works and how to run it |
 | `store-console/backend/` | FastAPI app, with mock and AWS modes |
 | `store-console/frontend/` | React console |
