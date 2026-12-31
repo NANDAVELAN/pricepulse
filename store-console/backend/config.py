@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 1200
     llm_temperature: float = 0.2
 
+    # Read-only role that runs the SQL written by the LLM. Empty = the chat cannot query Redshift
+    chat_role_arn: str = ""
+
     # Amazon Bedrock. Uses the AWS login, so it has no key. Empty = off
     bedrock_model_id: str = ""
 
