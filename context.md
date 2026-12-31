@@ -156,7 +156,7 @@ The current price in a store is its latest `SYNC-` or `UNDO-` price change, else
 - **The login check covers the whole app, not single routes** (`dependencies` in `main.py`), so a new route is protected by default. Only `/api/health` is open.
 - **A queue sits between the app and the Lambda.** The message is kept until the Lambda finishes, so a short failure is retried without crawling again.
 - **Dates in fact tables are Indian dates, and times are UTC.** Older price sync rows still have the UTC date, which is one day early for changes made between 00:00 and 05:30.
-- **The chat cannot read customer names,** because the question and the query results go to an LLM provider outside the project.
+- **The chat cannot read customer names,** because the question and the query results go to an LLM provider outside the project. Its SQL is checked as text first, and then runs with its own Redshift login, which has no write grants and no grant on `customer_name`.
 - **Undo adds reverse rows** instead of deleting, so the price history stays complete.
 - **The product names are real; the costs, stock, customers and sales are simulated.**
 - **One bill calculation.** Both modes share `billing.py` so totals cannot drift apart.

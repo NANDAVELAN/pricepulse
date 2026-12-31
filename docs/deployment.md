@@ -48,6 +48,7 @@ All are tagged `Project=pricepulse`.
 | Read objects | `pricepulse/*` and the app package in that bucket |
 | Write objects | `pricepulse/price_sync/latest/*`, for Undo |
 | Read parameters | `/pricepulse/*` in Parameter Store |
+| Switch to `pricepulse-chat-role`, allowed by that role's trust policy | The chat's SQL only, see below |
 | `AmazonSSMManagedInstanceCore` | Shell and deploys through Session Manager |
 
 IAM alone is not enough: Redshift also needs these grants, which were run once.
@@ -59,6 +60,27 @@ GRANT INSERT ON gold.gold_fact_price_changes TO "IAMR:pricepulse-app-ec2-role";
 ```
 
 `ALL TABLES` covers only tables that exist at that moment. Run the `SELECT` grant again after adding a table.
+
+### The chat's own login
+
+SQL written by the chat's LLM does not run as the server's role. For that SQL only, the app switches to `pricepulse-chat-role` ([infra/chat_role.tf](../infra/chat_role.tf)), which can read but not write, and cannot read `customer_name`. The setting `CHAT_ROLE_ARN` holds the role's ARN: in `/etc/pricepulse.env` on the server, and in `store-console/backend/.env` locally. `terraform output chat_role_arn`, run in `infra`, prints it. If it is empty or the role cannot be used, the chat's queries fail; they never use the server's role instead.
+
+```sql
+CREATE USER "IAMR:pricepulse-chat-role" PASSWORD DISABLE;
+GRANT USAGE ON SCHEMA gold TO "IAMR:pricepulse-chat-role";
+GRANT SELECT ON
+  gold.gold_dim_stores, gold.gold_dim_products, gold.gold_dim_suppliers, gold.gold_dim_date, gold.gold_dim_promotions,
+  gold.gold_fact_orders, gold.gold_fact_sales, gold.gold_fact_payments, gold.gold_fact_inventory, gold.gold_fact_competitor,
+  gold.gold_fact_price_changes, gold.gold_fact_returns, gold.gold_fact_pos_bills, gold.gold_fact_pos_bill_lines
+TO "IAMR:pricepulse-chat-role";
+-- Every column except customer_name
+GRANT SELECT (customer_sk, customer_id, city, country, customer_segment, loyalty_tier, signup_date, is_active)
+ON gold.gold_dim_customers TO "IAMR:pricepulse-chat-role";
+-- By default every user may create tables in the public schema
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+Never grant this role `ALL TABLES`: that would include customer names. After adding a table that the chat should read, grant that table by name.
 
 ## Price sync stays on the local PC
 
@@ -185,6 +207,7 @@ Redshift also has its own endpoint in the VPC, which AWS manages; `status` leave
 | "The database took too long to answer" | The query passed its time limit and was cancelled. Redshift may still be waking up: try again. If the log says "Could not cancel", the role lacks `redshift-data:CancelStatement` |
 | "Can't reach AWS" | Look in the app log. The message suggests `aws login`, but on the server the cause is the role's permissions or Redshift |
 | Chat gives only simple answers | No LLM keys in Parameter Store, or the app has not restarted since they were added |
+| Chat says it cannot query the data | `CHAT_ROLE_ARN` is empty, or the role cannot be used; the app log has the reason. For one new table only, its grant to the chat's login is missing |
 | Silver to Gold fails to connect or times out | The VPC endpoints are deleted. Run `.\deploy\pricepulse-cost.ps1 glue-on`, then run the job again |
 | A new bill does not show after 2 minutes | Refresh the page. If it is still missing, look in the log of the Lambda `pricepulse-pos-loader` and in the queue `pricepulse-pos-load-dlq` |
 

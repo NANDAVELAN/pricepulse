@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass
@@ -9,11 +10,15 @@ from typing import Any
 import boto3
 import httpx
 from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 from ..config import settings
 from ..models import ChatMessageInput, ChatResponse
 from .aws_service import AwsStoreService
 from .chat_fallback import _build_live_warehouse_fallback
+from .redshift_client import QueryError, RedshiftDataClient
+
+logger = logging.getLogger(__name__)
 
 REDSHIFT_SCHEMA_DOC = """Redshift schema `gold` tables in database `pricepulse_dw`:
 - gold.gold_dim_stores(store_sk BIGINT, store_id VARCHAR, store_name VARCHAR, city VARCHAR, country VARCHAR, store_type VARCHAR, opened_date DATE, timezone VARCHAR, is_active BOOLEAN)
@@ -186,7 +191,25 @@ def _build_provider_specs() -> list[ProviderSpec]:
     return ordered
 
 
-def _run_tool(name: str | None, args: dict[str, Any], aws_service: AwsStoreService, tables_touched: list[str]) -> str:
+def _chat_db() -> RedshiftDataClient:
+    """SQL written by the LLM gets its own read-only login. Without it the query fails; it never uses the app's login."""
+    if not settings.chat_role_arn:
+        raise QueryError("The chat's read-only login is not set up")
+    try:
+        creds = boto3.client("sts", region_name=settings.aws_region).assume_role(
+            RoleArn=settings.chat_role_arn, RoleSessionName="pricepulse-chat", DurationSeconds=900
+        )["Credentials"]
+    except (BotoCoreError, ClientError) as e:
+        logger.warning("Could not switch to the chat role: %s", e)
+        raise QueryError("The chat's read-only login is not available") from None  # AWS's message holds the account ID
+    return RedshiftDataClient(
+        aws_access_key_id=creds["AccessKeyId"],
+        aws_secret_access_key=creds["SecretAccessKey"],
+        aws_session_token=creds["SessionToken"],
+    )
+
+
+def _run_tool(name: str | None, args: dict[str, Any], tables_touched: list[str]) -> str:
     if name != "run_redshift_query":
         result: Any = {"error": f"Unknown tool: {name}"}
     else:
@@ -195,7 +218,7 @@ def _run_tool(name: str | None, args: dict[str, Any], aws_service: AwsStoreServi
             for tbl in _extract_tables_used(safe_sql):
                 if tbl not in tables_touched:
                     tables_touched.append(tbl)
-            rows = aws_service.db.execute_sql(safe_sql, timeout_seconds=30.0, max_rows=CHAT_MAX_ROWS)
+            rows = _chat_db().execute_sql(safe_sql, timeout_seconds=30.0, max_rows=CHAT_MAX_ROWS)
             result = {"row_count": len(rows), "rows": rows[:50]}
         except Exception as sql_exc:
             result = {"error": str(sql_exc)}
@@ -205,7 +228,6 @@ def _run_tool(name: str | None, args: dict[str, Any], aws_service: AwsStoreServi
 def _call_bedrock_with_tools(
     model_id: str,
     base_messages: list[dict[str, Any]],
-    aws_service: AwsStoreService,
     deadline: float,
 ) -> tuple[str, list[str]]:
     system = [{"text": m["content"]} for m in base_messages if m["role"] == "system"]
@@ -255,7 +277,7 @@ def _call_bedrock_with_tools(
         messages.append({"role": "user", "content": [
             {"toolResult": {
                 "toolUseId": call["toolUseId"],
-                "content": [{"text": _run_tool(call["name"], call["input"], aws_service, tables_touched)}],
+                "content": [{"text": _run_tool(call["name"], call["input"], tables_touched)}],
             }}
             for call in calls
         ]})
@@ -268,7 +290,6 @@ def _call_model_with_tools(
     spec: ProviderSpec,
     model_id: str,
     base_messages: list[dict[str, Any]],
-    aws_service: AwsStoreService,
     deadline: float,
 ) -> tuple[str, list[str]]:
     messages = list(base_messages)
@@ -330,7 +351,7 @@ def _call_model_with_tools(
                 {
                     "role": "tool",
                     "tool_call_id": tc["id"],
-                    "content": _run_tool(fn_name, args, aws_service, tables_touched),
+                    "content": _run_tool(fn_name, args, tables_touched),
                 }
             )
 
@@ -382,11 +403,11 @@ def answer_llm_chat(
                 try:
                     if spec.name == "bedrock":
                         answer_text, tables_touched = _call_bedrock_with_tools(
-                            model_id, base_messages, aws_service, deadline
+                            model_id, base_messages, deadline
                         )
                     else:
                         answer_text, tables_touched = _call_model_with_tools(
-                            client, spec, model_id, base_messages, aws_service, deadline
+                            client, spec, model_id, base_messages, deadline
                         )
                     aws_service.llm_connected = True
                     aws_service.llm_provider = spec.display_name if idx == 0 else f"{spec.display_name} (fallback)"

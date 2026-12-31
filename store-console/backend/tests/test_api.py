@@ -245,6 +245,16 @@ class FakeRedshift:
         }
 
 
+class FakeSts:
+    def __init__(self):
+        self.fail = False
+
+    def assume_role(self, **_):
+        if self.fail:
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "arn:aws:iam::<account>:role/x"}}, "AssumeRole")
+        return {"Credentials": {"AccessKeyId": "chat", "SecretAccessKey": "s", "SessionToken": "t"}}
+
+
 class FakeFirehose:
     def __init__(self):
         self.records = []
@@ -261,8 +271,14 @@ class FakeFirehose:
 def aws_fake(monkeypatch):
     fake = FakeFirehose()
     fake.redshift = FakeRedshift()
-    fakes = {"redshift-data": fake.redshift, "firehose": fake}
-    monkeypatch.setattr(boto3, "client", lambda name, **_: fakes[name])
+    fake.chat_redshift, fake.sts = FakeRedshift(), FakeSts()
+    fake.services = {"redshift-data": fake.redshift, "firehose": fake, "sts": fake.sts}
+
+    def make_client(name, aws_access_key_id=None, **_):
+        return fake.chat_redshift if aws_access_key_id == "chat" else fake.services[name]
+
+    monkeypatch.setattr(boto3, "client", make_client)
+    monkeypatch.setattr(settings, "chat_role_arn", "test-chat-role")
     monkeypatch.setattr(main, "aws_service", None)
     monkeypatch.setattr(settings, "data_mode", "aws")
     monkeypatch.setattr(settings, "firehose_stream_name", "test-stream")
@@ -365,7 +381,7 @@ def _fake_llm(monkeypatch, handler):
 
 def test_aws_chat_runs_query_and_caps_rows(aws_fake, monkeypatch):
     many = [[{"longValue": n}] for n in range(1000)]
-    real_result = aws_fake.redshift.get_statement_result
+    real_result = aws_fake.chat_redshift.get_statement_result
     pages = []
 
     def result(Id, **kw):
@@ -374,7 +390,7 @@ def test_aws_chat_runs_query_and_caps_rows(aws_fake, monkeypatch):
         pages.append(kw)
         return {"ColumnMetadata": [{"name": "n"}], "Records": many, "NextToken": "more" if len(pages) < 3 else None}
 
-    monkeypatch.setattr(aws_fake.redshift, "get_statement_result", result)
+    monkeypatch.setattr(aws_fake.chat_redshift, "get_statement_result", result)
     sent = []
 
     def handler(request):
@@ -406,8 +422,7 @@ class FakeBedrock:
 
 def _use_bedrock(monkeypatch, aws_fake, replies):
     bedrock = FakeBedrock(replies)
-    fakes = {"redshift-data": aws_fake.redshift, "bedrock-runtime": bedrock}
-    monkeypatch.setattr(boto3, "client", lambda name, **_: fakes[name])
+    aws_fake.services["bedrock-runtime"] = bedrock
     monkeypatch.setattr(settings, "bedrock_model_id", "test-model")
     monkeypatch.setattr(settings, "llm_provider_order", "bedrock,huggingface,openrouter")
     return bedrock
@@ -431,7 +446,37 @@ def test_aws_chat_uses_bedrock_and_blocks_writes(aws_fake, monkeypatch):
     assert [m["role"] for m in bedrock.sent[0]["messages"]] == ["user", "assistant", "user"]
     assert "Only read-only" in bedrock.sent[1]["messages"][-1]["content"][0]["toolResult"]["content"][0]["text"]
     assert "row_count" in bedrock.sent[2]["messages"][-1]["content"][0]["toolResult"]["content"][0]["text"]
-    assert not any("DELETE" in q for q in aws_fake.redshift.queries)
+    assert not any("DELETE" in q for q in aws_fake.redshift.queries + aws_fake.chat_redshift.queries)
+
+
+CHAT_SQL = "SELECT store_id FROM gold.gold_dim_stores LIMIT 5"
+
+
+def _ask_chat_to_run_sql(monkeypatch, aws_fake):
+    """Returns what the LLM got back for its query."""
+    bedrock = _use_bedrock(monkeypatch, aws_fake, [
+        [{"toolUse": {"toolUseId": "1", "name": "run_redshift_query", "input": {"sql": CHAT_SQL}}}],
+        [{"text": "Done."}],
+    ])
+    assert client.post("/api/chat", json={"store_id": "S001", "question": "Stores?"}).json()["answer"] == "Done."
+    return json.loads(bedrock.sent[1]["messages"][-1]["content"][0]["toolResult"]["content"][0]["text"])
+
+
+def test_chat_sql_runs_with_the_read_only_login(aws_fake, monkeypatch):
+    assert _ask_chat_to_run_sql(monkeypatch, aws_fake)["row_count"] == 1
+    assert aws_fake.chat_redshift.queries == [CHAT_SQL]
+    assert CHAT_SQL not in aws_fake.redshift.queries
+
+
+@pytest.mark.parametrize("problem", ["not set", "refused"])
+def test_chat_sql_never_falls_back_to_the_app_login(aws_fake, monkeypatch, problem):
+    if problem == "not set":
+        monkeypatch.setattr(settings, "chat_role_arn", "")
+    else:
+        aws_fake.sts.fail = True
+    error = _ask_chat_to_run_sql(monkeypatch, aws_fake)["error"]
+    assert "read-only login" in error and "arn:" not in error  # the LLM is outside the project
+    assert CHAT_SQL not in aws_fake.redshift.queries
 
 
 def test_aws_chat_falls_back_when_bedrock_fails(aws_fake, monkeypatch):

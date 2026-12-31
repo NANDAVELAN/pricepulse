@@ -1,4 +1,4 @@
-# PricePulse infrastructure as code: the two price sync queues. The GitHub deploy role is in github_deploy.tf.
+# PricePulse infrastructure as code: the two price sync queues. The roles are in github_deploy.tf and chat_role.tf.
 # They were made by hand in the console and brought under Terraform with `terraform import` (see README.md here).
 
 terraform {

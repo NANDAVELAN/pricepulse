@@ -53,8 +53,8 @@ class TTLCache:
 class RedshiftDataClient:
     """Executes parameterized SQL against Redshift Serverless via boto3 redshift-data."""
 
-    def __init__(self) -> None:
-        self._client = boto3.client("redshift-data", region_name=settings.aws_region)
+    def __init__(self, **credentials: str) -> None:
+        self._client = boto3.client("redshift-data", region_name=settings.aws_region, **credentials)
         self.cache = TTLCache(ttl_seconds=settings.cache_ttl_seconds)
 
     @staticmethod
